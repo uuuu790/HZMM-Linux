@@ -3,7 +3,8 @@ import os from 'os'
 import fs from 'fs'
 import path from 'path'
 import { execFileSync } from 'child_process'
-import { path7za } from '7zip-bin'
+import { fileURLToPath } from 'url'
+import { sevenZipPath } from '../../src/main/services/seven-zip'
 import {
   isSafePath,
   validateEntries,
@@ -21,6 +22,8 @@ import {
 } from '../../src/main/services/archive'
 
 const IS_WINDOWS = process.platform === 'win32'
+// The 7zzs HZMM ships (resources/7zip/) runs on Linux only.
+const IS_LINUX = process.platform === 'linux'
 const DEST = IS_WINDOWS ? 'C:\\tmp\\hzmm-extract' : '/tmp/hzmm-extract'
 
 describe('archive.isHostAllowed — download allowlist matching (every redirect hop)', () => {
@@ -372,7 +375,7 @@ describe('archive.detectArchiveFormat — magic byte sniffing', () => {
   })
 })
 
-describe('archive.extract7z — 7z extraction', () => {
+describe.runIf(IS_LINUX)('archive.extract7z — 7z extraction', () => {
   let dir, pakOnly7z, ue4ss7z
   beforeAll(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hzmm-7z-'))
@@ -383,14 +386,14 @@ describe('archive.extract7z — 7z extraction', () => {
     fs.writeFileSync(path.join(pakSrc, 'sub', 'TestMod_P.pak'), 'PAKDATA')
     fs.writeFileSync(path.join(pakSrc, 'readme.txt'), 'hello')
     pakOnly7z = path.join(dir, 'pak-only.7z')
-    execFileSync(path7za, ['a', pakOnly7z, '.'], { cwd: pakSrc })
+    execFileSync(sevenZipPath(), ['a', pakOnly7z, '.'], { cwd: pakSrc })
 
     // ue4ss fixture: MyMod/Scripts/main.lua
     const ueSrc = path.join(dir, 'ue-src')
     fs.mkdirSync(path.join(ueSrc, 'MyMod', 'Scripts'), { recursive: true })
     fs.writeFileSync(path.join(ueSrc, 'MyMod', 'Scripts', 'main.lua'), 'print("hi")')
     ue4ss7z = path.join(dir, 'ue4ss.7z')
-    execFileSync(path7za, ['a', ue4ss7z, '.'], { cwd: ueSrc })
+    execFileSync(sevenZipPath(), ['a', ue4ss7z, '.'], { cwd: ueSrc })
   })
   afterAll(() => { fs.rmSync(dir, { recursive: true, force: true }) })
 
@@ -422,5 +425,60 @@ describe('archive.extract7z — 7z extraction', () => {
     const analysis = await extract7z(ue4ss7z, dest)
     expect(analysis.type).toBe('ue4ss-mod')
     expect(fs.existsSync(path.join(dest, 'MyMod', 'Scripts', 'main.lua'))).toBe(true)
+  })
+})
+
+describe.runIf(IS_LINUX)('archive.extract7z — links in a .7z never reach the destination', () => {
+  // tests/fixtures/7z/README.md says what each archive holds and how it was
+  // made. Each case extracts into <case>/dest, which already holds a mod of
+  // the player's; the escaping links point at <case>/victim.
+  const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../fixtures/7z')
+  let root
+  beforeAll(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'hzmm-7z-links-')) })
+  afterAll(() => { fs.rmSync(root, { recursive: true, force: true }) })
+
+  function makeCase(name) {
+    const dest = path.join(root, name, 'dest')
+    const victim = path.join(root, name, 'victim')
+    fs.mkdirSync(dest, { recursive: true })
+    fs.mkdirSync(victim)
+    fs.writeFileSync(path.join(dest, 'Players_P.pak'), 'PLAYER')
+    return { dest, victim }
+  }
+  function linksIn(dir) {
+    const found = []
+    for (const entry of fs.readdirSync(dir)) {
+      const full = path.join(dir, entry)
+      const st = fs.lstatSync(full)
+      if (st.isSymbolicLink()) found.push(full)
+      else if (st.isDirectory()) found.push(...linksIn(full))
+    }
+    return found
+  }
+  async function expectRejectedUntouched(fixture, type) {
+    const archive = path.join(FIXTURES, fixture)
+    expect((await extract7z(archive, null, true)).type).toBe(type)
+    const { dest, victim } = makeCase(fixture)
+    await expect(extract7z(archive, dest)).rejects.toThrow()
+    expect(fs.readdirSync(victim)).toEqual([])
+    expect(fs.readdirSync(dest)).toEqual(['Players_P.pak'])
+    expect(fs.readFileSync(path.join(dest, 'Players_P.pak'), 'utf8')).toBe('PLAYER')
+    expect(linksIn(path.dirname(dest))).toEqual([])
+  }
+
+  it('a pak-only archive: a link out of the folder, then a file through it', async () => {
+    await expectRejectedUntouched('symlink-escape-pak.7z', 'pak-only')
+  })
+
+  it('a UE4SS mod: a link out of the folder, then a file through it', async () => {
+    await expectRejectedUntouched('symlink-escape-mod.7z', 'ue4ss-mod')
+  })
+
+  it('a link that stays inside the mod (made on Linux)', async () => {
+    await expectRejectedUntouched('symlink-inside-linux.7z', 'ue4ss-mod')
+  })
+
+  it('a link that stays inside the mod (a Windows symbolic link)', async () => {
+    await expectRejectedUntouched('symlink-inside-windows.7z', 'ue4ss-mod')
   })
 })

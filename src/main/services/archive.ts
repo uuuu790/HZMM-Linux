@@ -1,19 +1,14 @@
 import StreamZip from 'node-stream-zip'
 import { createExtractorFromFile } from 'node-unrar-js'
 import Seven, { type SevenEntry, type SevenStream } from 'node-7z'
-import { path7za } from '7zip-bin'
 import { net, type ClientRequest, type IncomingMessage } from 'electron'
 import fs from 'fs'
 import path from 'path'
 import type { Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { isPathWithin } from './path-safety'
+import { sevenZipPath } from './seven-zip'
 import type { LocalModRef } from '../ipc/types'
-
-// In a packaged app the 7za binary lives inside app.asar, which the OS cannot
-// execute — electron-builder unpacks it (asarUnpack in electron-builder.yml)
-// and the runnable copy lives under app.asar.unpacked. In dev this is a no-op.
-const SEVEN_BIN = path7za.replace('app.asar', 'app.asar.unpacked')
 
 // Decompression-bomb guard. A few-KB archive can declare entries that expand
 // to tens of GB and fill the disk, so we reject before writing the first byte
@@ -107,11 +102,13 @@ function resolveCollisionFreePath(destPath: string): string {
 // a symlink's target — so a `link -> C:\` entry followed by `link/x` could write
 // outside the tree. lstat does NOT follow links. Both extract7z branches run
 // this on a TEMP dir and only move content into the live destination after the
-// walk passes, so a detected link never lands in the game folders. Residual: on
-// symlink-capable systems (the Linux fork; Windows with dev mode/elevation) 7za
-// can still write THROUGH a link during extraction into the temp dir — this
-// walk is containment + detection, not prevention. On default Windows, link
-// creation itself fails without elevation.
+// walk passes, so a detected link never lands in the game folders. On default
+// Windows, link creation itself fails without elevation. Where links can be
+// made (Windows in developer mode or elevated; the Linux fork), 7za creates
+// the ones that stay inside the extraction folder, which this walk then
+// rejects, and refuses ones that point outside it ("Dangerous link path was
+// ignored"; 7-Zip 25.01 tightened that check and added -snld20 to skip it,
+// which HZMM never passes).
 function assertNoSymlinks(dir: string): void {
   for (const entry of fs.readdirSync(dir)) {
     const full = path.join(dir, entry)
@@ -682,7 +679,8 @@ function extract7z(archivePath: string, destDir: string | null, analyzeOnly: tru
 function extract7z(archivePath: string, destDir: string, analyzeOnly?: boolean): Promise<ArchiveAnalysis>
 async function extract7z(archivePath: string, destDir: string | null, analyzeOnly = false): Promise<ArchiveAnalysis> {
   const rawEntries: SevenEntry[] = []
-  const listStream = Seven.list(archivePath, { $bin: SEVEN_BIN })
+  const sevenBin = sevenZipPath()
+  const listStream = Seven.list(archivePath, { $bin: sevenBin })
   listStream.on('data', (entry) => rawEntries.push(entry))
   await sevenStreamDone(listStream)
 
@@ -716,7 +714,7 @@ async function extract7z(archivePath: string, destDir: string | null, analyzeOnl
     const tempDir = path.join(destDir, '_hzmm_7z_temp')
     try {
       fs.rmSync(tempDir, { recursive: true, force: true })
-      await sevenStreamDone(Seven.extractFull(archivePath, tempDir, { $bin: SEVEN_BIN }))
+      await sevenStreamDone(Seven.extractFull(archivePath, tempDir, { $bin: sevenBin }))
       assertNoSymlinks(tempDir)
       const moveDeepPaks = (dir: string): void => {
         for (const entry of fs.readdirSync(dir)) {
@@ -741,7 +739,7 @@ async function extract7z(archivePath: string, destDir: string | null, analyzeOnl
     // can't plausibly contain an entry with the same name.
     const tempDir = path.join(destDir, `_hzmm_7z_extract_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`)
     try {
-      await sevenStreamDone(Seven.extractFull(archivePath, tempDir, { $bin: SEVEN_BIN }))
+      await sevenStreamDone(Seven.extractFull(archivePath, tempDir, { $bin: sevenBin }))
       assertNoSymlinks(tempDir)
       // Merge-move preserving structure. renameSync replaces existing files,
       // matching 7za's previous overwrite-on-extract (-y) behavior into destDir.

@@ -1,0 +1,2 @@
+# Run in WSL / Linux: keep LF on Windows checkouts
+tests/fixtures/7z/*.sh text eol=lf

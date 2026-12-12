@@ -9,10 +9,6 @@ directories:
 files:
   - out/**
   - package.json
-# 7za must live outside app.asar to be spawnable (archive.js swaps
-# app.asar -> app.asar.unpacked when resolving the binary path).
-asarUnpack:
-  - node_modules/7zip-bin/**
 linux:
   target:
     - AppImage
@@ -24,4 +20,12 @@ linux:
 extraResources:
   - from: resources/icon.png
     to: icon.png
+  # The 7zzs HZMM opens .7z mods with, and the license it ships under
+  # (resources/7zip/README.md). Next to app.asar it is a plain file Linux
+  # can run; src/main/services/seven-zip.ts looks for it there.
+  - from: resources/7zip
+    to: 7zip
+    filter:
+      - 7zzs
+      - License.txt
 forceCodeSigning: false

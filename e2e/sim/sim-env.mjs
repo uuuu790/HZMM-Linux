@@ -7,7 +7,6 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { execFileSync } from 'child_process';
-import { path7za } from '7zip-bin';
 
 export const HUMANITZ_APP_ID = '1766060';
 
@@ -127,11 +126,12 @@ export function buildSimEnv(home, repoRoot) {
     'README.txt': 'Cool guns mod',
   });
 
-  // 7z with the pak nested in a folder (spawns the bundled 7za)
+  // 7z with the pak nested in a folder (made with the 7zzs HZMM ships;
+  // installing it spawns the packaged copy)
   const bl = mk(path.join(staging, 'BetterLoot'));
   put(path.join(bl, 'BetterLoot/BetterLoot_P.pak'), pakV11(['HumanitZ/Content/Shared/Loot.uasset', 'HumanitZ/Content/Loot/Tables.uasset']));
   archives.betterLoot = path.join(modsIn, 'BetterLoot.7z');
-  execFileSync(path7za, ['a', '-bd', archives.betterLoot, '.'], { cwd: bl, stdio: 'ignore' });
+  execFileSync(path.join(repoRoot, 'resources/7zip/7zzs'), ['a', '-bd', archives.betterLoot, '.'], { cwd: bl, stdio: 'ignore' });
 
   // rar — only when the (non-free) `rar` tool is installed
   if (hasCommand('rar')) {

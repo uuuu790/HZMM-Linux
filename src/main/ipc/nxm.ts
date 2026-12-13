@@ -22,9 +22,11 @@ import { app, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'elect
 import { execFileSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
+import { randomUUID } from 'crypto'
 import path from 'path'
 import configStore from '../services/config-store'
 import logger from '../services/logger'
+import { isGameRunning } from '../services/process-detector'
 import { resolveNexusDownloadUrl, downloadAndInstallResolvedFile } from './mods-download'
 import { recordInstall, flattenLandedMods } from './nexus-install-tracker'
 import { runUpdateWithStateRestore } from './mods-update-flow'
@@ -172,6 +174,64 @@ function send(channel: string, payload: unknown): void {
 
 const nxmInFlight = new Set<string>()
 
+// A link clicked while HumanitZ runs: the game keeps the paks it mounted (and
+// UE4SS its dlls) open, so replacing an installed mod fails with EBUSY, and a
+// new one only applies after a restart. Ask first, as every other mod action
+// does: the renderer shows the confirm and answers via nxm:answer-game-running.
+// No window, or no answer within 10 minutes, counts as "don't". A question
+// stays retrievable (nxm:pending-game-running) for a renderer that reloaded,
+// and clicking the same link again brings it back up.
+interface PendingGameRunningQuestion {
+  requestId: string
+  modId: number
+  /** Two files of one mod page are two questions: the dialog names the file. */
+  fileId: number
+  lockKey: string
+  settle: (proceed: boolean) => void
+}
+const pendingGameRunningQuestions = new Map<string, PendingGameRunningQuestion>()
+const GAME_RUNNING_ANSWER_TIMEOUT_MS = 10 * 60 * 1000
+
+function bringWindowForward(win: BrowserWindow): void {
+  // The link may arrive while HZMM sits in the tray: the question must be seen.
+  if (win.isMinimized()) win.restore()
+  if (!win.isVisible()) win.show()
+  win.focus()
+}
+
+async function proceedDespiteRunningGame(modId: number, fileId: number, lockKey: string): Promise<boolean> {
+  let running = false
+  try { running = await isGameRunning() } catch { /* can't tell: install, as before */ }
+  if (!running) return true
+  const win = windowRef
+  if (!win || win.isDestroyed()) return false
+  bringWindowForward(win)
+  const requestId = randomUUID()
+  return new Promise<boolean>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const settle = (proceed: boolean): void => {
+      if (timer) clearTimeout(timer)
+      pendingGameRunningQuestions.delete(requestId)
+      resolve(proceed)
+    }
+    timer = setTimeout(() => settle(false), GAME_RUNNING_ANSWER_TIMEOUT_MS)
+    pendingGameRunningQuestions.set(requestId, { requestId, modId, fileId, lockKey, settle })
+    send('nxm:confirm-game-running', { requestId, modId, fileId })
+  })
+}
+
+// The same link clicked again while its question waits: show that question
+// again (the renderer ignores one it is already showing). false = no question
+// waits for this link — its download is under way.
+function resurfaceGameRunningQuestion(lockKey: string): boolean {
+  const q = [...pendingGameRunningQuestions.values()].find(p => p.lockKey === lockKey)
+  const win = windowRef
+  if (!q || !win || win.isDestroyed()) return false
+  bringWindowForward(win)
+  send('nxm:confirm-game-running', { requestId: q.requestId, modId: q.modId, fileId: q.fileId })
+  return true
+}
+
 // Entry point for both launch paths: cold start (own argv, deferred until the
 // renderer loaded) and second-instance (commandLine argv).
 export async function handleNxmUrl(urlStr: unknown): Promise<void> {
@@ -197,10 +257,17 @@ export async function handleNxmUrl(urlStr: unknown): Promise<void> {
     return
   }
   const lockKey = `${parsed.modId}:${parsed.fileId}`
-  if (nxmInFlight.has(lockKey)) return
+  if (nxmInFlight.has(lockKey)) {
+    if (resurfaceGameRunningQuestion(lockKey)) logger.info(`nxm: ${lockKey} clicked again — its question is shown again`)
+    return
+  }
   nxmInFlight.add(lockKey)
-  send('nxm:install-started', { modId: parsed.modId, fileId: parsed.fileId })
   try {
+    if (!(await proceedDespiteRunningGame(parsed.modId, parsed.fileId, lockKey))) {
+      logger.info(`nxm: ${lockKey} not installed — the game is running and the player chose to wait`)
+      return
+    }
+    send('nxm:install-started', { modId: parsed.modId, fileId: parsed.fileId })
     const resolved = await resolveNexusDownloadUrl(
       { game: parsed.game, modId: parsed.modId, fileId: parsed.fileId, key: parsed.key, expires: parsed.expires },
       apiKey
@@ -263,4 +330,18 @@ export function registerNxmIpc(): void {
     logger.info(`nxm: handler ${on ? 'enabled' : 'disabled'}`)
     return { enabled: on, isDefault: isNxmProtocolClient() }
   })
+
+  // The player's answer to nxm:confirm-game-running. false = no such question
+  // pending (already answered or timed out).
+  ipcMain.handle('nxm:answer-game-running', (_: IpcMainInvokeEvent, requestId: unknown, proceed: unknown) => {
+    const q = typeof requestId === 'string' ? pendingGameRunningQuestions.get(requestId) : undefined
+    if (!q) return false
+    q.settle(proceed === true)
+    return true
+  })
+
+  // The questions still waiting, for a renderer that (re)loaded after they
+  // were sent — an IPC event isn't replayed to a listener added later.
+  ipcMain.handle('nxm:pending-game-running', () =>
+    [...pendingGameRunningQuestions.values()].map(({ requestId, modId, fileId }) => ({ requestId, modId, fileId })))
 }

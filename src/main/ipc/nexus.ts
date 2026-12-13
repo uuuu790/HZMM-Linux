@@ -36,14 +36,16 @@ import {
   getInstalledMods,
   forgetInstalled,
   matchSourcesToMods,
+  mergeInstallReceipt,
   mergeLinkIntoReceipts,
+  selectReceiptForRollback,
 } from './nexus-install-tracker'
-import { listModVersions, restoreArchivedVersion, removePakVariants } from './mod-versions'
+import { listModVersions, readSnapshot, restoreArchivedVersion } from './mod-versions'
 import { checkUpdates } from './nexus-update-checker'
-import { scanMods, invalidateCache } from './mods-scan'
+import { scanMods, invalidateCache, isCacheValid, getCachedMods } from './mods-scan'
 import { runUpdateWithStateRestore } from './mods-update-flow'
 import { getAllPaksPaths, getUe4ssModsPath, getPaksPath } from '../services/steam-detector'
-import type { LocalModRef, NexusInstallReceipt } from './types'
+import type { LocalModRef, NexusInstallReceipt, ScannedMod } from './types'
 
 /** The V1 users/validate.json fields used here. */
 interface NexusValidateResponse {
@@ -255,8 +257,9 @@ function registerNexusIpc(mainWindow: BrowserWindow | null | undefined): void {
   // Update an installed mod IN PLACE: snapshot the user-local state the
   // reinstall would otherwise wipe (enabled/disabled + edited UE4SS configs),
   // install the new file, then re-apply the snapshot. The snapshot reads the
-  // PRE-update receipt's localMods (that's what is on disk right now); a new
-  // version that renames its files simply finds nothing to re-apply onto.
+  // PRE-update receipt's localMods (that's what is on disk right now); a pak
+  // the new version renamed is carried over to its new filename by the update
+  // flow (mods-renamed-update.ts).
   // Shares the in-flight guard with install-file.
   ipcMain.handle('nexus:update-file', async (_: IpcMainInvokeEvent, modId: unknown, fileId: unknown, version: unknown) => {
     if (!isPositiveInt(modId)) throw new Error('Invalid mod id')
@@ -302,8 +305,34 @@ function registerNexusIpc(mainWindow: BrowserWindow | null | undefined): void {
 
   // Retained snapshots for the rollback UI: { [modId]: [{dir, version,
   // fileId, savedAt}] } newest first (object keys arrive as strings).
-  ipcMain.handle('nexus:list-mod-versions', () =>
-    listModVersions(path.join(configStore.getConfigDir(), 'mod-versions')))
+  // Each kept version comes with the Library rows it can be rolled back from
+  // (appliesTo): a mod page can have several files installed, and "Roll back"
+  // belongs on the rows of the file a version was replaced by, not on every
+  // row of the page. Settled the same way the rollback itself settles it.
+  ipcMain.handle('nexus:list-mod-versions', () => {
+    const versions = listModVersions(path.join(configStore.getConfigDir(), 'mod-versions'))
+    const stored: NexusInstallReceipt[] = configStore.get('nexusInstalledMods', [])
+    const receipts = Array.isArray(stored) ? stored : []
+    let mods: ScannedMod[] = []
+    // The Library's own list when it is current (this runs with every refresh of it).
+    try { mods = isCacheValid() ? getCachedMods() : scanMods() } catch { /* no game folder: no row to roll back from */ }
+    const filenames = mods.map(m => m.filename)
+    for (const [modId, list] of Object.entries(versions)) {
+      for (const info of list) {
+        info.appliesTo = []
+        try {
+          const snapshot = readSnapshot(info.dir)
+          if (!snapshot.complete || snapshot.items.length === 0) continue
+          const current = selectReceiptForRollback(receipts, Number(modId), {
+            supersededBy: snapshot.supersededBy,
+            localMods: snapshot.items.map(item => ({ modType: item.kind, name: item.name })),
+          })
+          if (current) info.appliesTo = matchSourcesToMods([current], mods, filenames).map(source => source.filename)
+        } catch { /* unreadable, or it cannot be told which file it belongs to: no row offers it */ }
+      }
+    }
+    return versions
+  })
 
   // Replace a mod's current files with an archived snapshot. The receipt is
   // rewritten to the archived fileId/version, so the update badge reappears —
@@ -317,26 +346,42 @@ function registerNexusIpc(mainWindow: BrowserWindow | null | undefined): void {
     if (!isPathWithin(path.join(retentionRoot, String(modId)), resolved)) throw new Error('Invalid snapshot path')
     const gamePath = configStore.get('gamePath')
     if (!gamePath) throw new Error('Game path not set')
-    const modPaths = {
-      paksPaths: getAllPaksPaths(gamePath),
-      ue4ssModsPath: getUe4ssModsPath(gamePath),
-      // null only when the game folder itself is gone; the copy then throws.
-      primaryPaksPath: getPaksPath(gamePath) as string,
-    }
-    // Clear the CURRENT version's paks first — an intervening load-order
-    // rename may have given them names the archived entries don't cover.
-    const receipts: NexusInstallReceipt[] = configStore.get('nexusInstalledMods', [])
-    const current = (Array.isArray(receipts) ? receipts : []).find(r => r && r.modId === modId)
-    for (const lm of Array.isArray(current?.localMods) ? current.localMods : []) {
-      if (lm && lm.modType === 'PAK' && lm.name) {
+    const primaryPaksPath = getPaksPath(gamePath)
+    if (!primaryPaksPath) throw new Error('GAME_FOLDER_INVALID')
+    const modPaths = { paksPaths: getAllPaksPaths(gamePath), ue4ssModsPath: getUe4ssModsPath(gamePath), primaryPaksPath }
+    // The paks of the version installed NOW make way with the rest — an
+    // intervening load-order rename may have given them names the archived
+    // entries don't cover. Which receipt that is gets settled before anything
+    // is touched: a mod page can have several files installed.
+    const stored: NexusInstallReceipt[] = configStore.get('nexusInstalledMods', [])
+    const receipts = Array.isArray(stored) ? stored : []
+    const snapshot = readSnapshot(resolved)
+    const current = selectReceiptForRollback(receipts, modId, {
+      supersededBy: snapshot.supersededBy,
+      localMods: snapshot.items.map(item => ({ modType: item.kind, name: item.name })),
+    })
+    const currentPaks = (Array.isArray(current?.localMods) ? current.localMods : [])
+      .filter(lm => lm && lm.modType === 'PAK' && typeof lm.name === 'string' && lm.name)
+      .map(lm => lm.name)
+    // Throws when it could not be done in full, with every file back where it
+    // was: the receipt and the snapshot then stay as they are too. The receipt
+    // is written as the rollback's last step (commit), while the files of the
+    // version rolled back from can still be put back if that write fails.
+    const restored = restoreArchivedVersion(modPaths, resolved, {
+      stagingRoot: gamePath,
+      currentPaks,
+      commit: (done) => {
         try {
-          assertSafeSegment('modName', lm.name)
-          removePakVariants(modPaths.paksPaths, lm.name)
-        } catch { /* skip unsafe receipt name */ }
-      }
-    }
-    const restored = restoreArchivedVersion(modPaths, resolved)
-    recordInstall(modId, restored.fileId, restored.localMods, restored.version)
+          configStore.set('nexusInstalledMods', mergeInstallReceipt(
+            receipts.filter(r => r !== current), modId, done.fileId, done.localMods, done.version, Date.now()))
+        } catch (err) {
+          // The store takes the new value before it writes the file: the
+          // receipts go back to what they were, like the files do.
+          try { configStore.set('nexusInstalledMods', receipts) } catch { /* the same write, failing again */ }
+          throw err
+        }
+      },
+    })
     try { fs.rmSync(resolved, { recursive: true, force: true }) } catch { /* consumed — cleanup is best-effort */ }
     invalidateCache()
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('mods:updated')

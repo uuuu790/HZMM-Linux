@@ -37,6 +37,22 @@ export function resolveModConfigPath(ue4ssModsPath: unknown, modFilename: unknow
   return resolveWithin(path.join(ue4ssModsPath, modFilename), relativePath)
 }
 
+// Files in a mod folder that are HZMM's own markers, never a mod's settings.
+export const NON_CONFIG_FILES: ReadonlySet<string> = new Set(['enabled.txt', '_hzmm_link.json'])
+
+const CONFIG_EXT_SET: ReadonlySet<string> = new Set(CONFIG_EXTENSIONS)
+
+// Whether a file of this name is one of a mod's settings files, by the rule
+// scanConfigDir lists them with: a settings extension, not one of HZMM's
+// markers, and for .lua / .txt (most of which are scripts and notes) "config"
+// in the name. A profile is only ever written back to files of such names.
+export function isConfigFileName(name: string): boolean {
+  const lower = name.toLowerCase()
+  const ext = path.extname(lower)
+  if (!CONFIG_EXT_SET.has(ext) || NON_CONFIG_FILES.has(lower)) return false
+  return (ext !== '.lua' && ext !== '.txt') || lower.includes('config')
+}
+
 // Shared: recursively scan a directory for config files.
 // Callers provide a collector closure that sees each matching file.
 export type ConfigFileCollector = (relativePath: string, fullPath: string, stat: Stats) => void

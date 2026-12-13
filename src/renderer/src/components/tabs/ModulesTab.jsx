@@ -43,7 +43,7 @@ function ModulesTab({
   updateAllBusy,
   updateAllProgress,
   nexusApiKey,
-  nexusLinkedSet,
+  nexusLinkedMap,
   onLinkMod,
   rollbackMap,
   onRollbackMod,
@@ -307,8 +307,8 @@ function ModulesTab({
         /* Empty library — nothing installed yet */
         <div className="flex flex-col items-center justify-center min-h-[40vh] text-slate-400 dark:text-slate-500 gap-3">
           <div className="relative">
-            <div className="absolute inset-0 rounded-full" style={{ backgroundColor: 'rgba(var(--accent-rgb), 0.1)', animation: 'emptyBreath 3s ease-in-out infinite' }} />
-            <Package className="relative w-14 h-14 opacity-40" style={{ animation: 'emptyBreath 3s ease-in-out infinite' }} />
+            <div className="absolute inset-0 rounded-full ambient-loop" style={{ backgroundColor: 'rgba(var(--accent-rgb), 0.1)', animation: 'emptyBreath 3s ease-in-out infinite' }} />
+            <Package className="relative w-14 h-14 opacity-40 ambient-loop" style={{ animation: 'emptyBreath 3s ease-in-out infinite' }} />
           </div>
           <h3 className="text-lg font-bold animate-slide-up" style={{ animationDelay: '100ms' }}>{t.noMods}</h3>
           <p className="text-sm animate-slide-up" style={{ animationDelay: '200ms' }}>{t.noModsDesc}</p>
@@ -316,7 +316,7 @@ function ModulesTab({
       ) : processedModules.length === 0 ? (
         /* Search / filter matched nothing */
         <div className="flex flex-col items-center justify-center py-12 text-slate-400 dark:text-slate-500 animate-slide-up" style={{ animationDuration: '500ms' }}>
-          <Search className="w-10 h-10 mb-3 opacity-40" style={{ animation: 'emptyBreath 3s ease-in-out infinite' }} />
+          <Search className="w-10 h-10 mb-3 opacity-40 ambient-loop" style={{ animation: 'emptyBreath 3s ease-in-out infinite' }} />
           <p className="text-sm font-bold">{t.noMods}</p>
         </div>
       ) : (
@@ -344,7 +344,7 @@ function ModulesTab({
             updateProgress,
             onUpdateMod,
             nexusApiKey,
-            nexusLinkedSet,
+            nexusLinkedMap,
             onLinkMod,
             rollbackMap,
             onRollbackMod,

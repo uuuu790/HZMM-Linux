@@ -47,17 +47,18 @@ PAK mods (resource mods) work without any of this — they're loaded by Unreal E
 ### Engine & Game
 - **UE4SS engine management** — Auto-deploys, updates, and flattens the UE4SS framework for Wine/Proton
 - **Game detection** — Auto-detects HumanitZ via native, Flatpak, and Snap Steam installs
-- **Launch via Steam** — Starts HumanitZ through `steam://rungameid/2358160` so your Proton settings apply
+- **Launch via Steam** — Starts HumanitZ through `steam://rungameid/1766060` so your Proton settings apply
 - **Game running alert** — Warns you before modifying files while the game is running
 
 ### Backup & Update
-- **World save backup** — Backup world saves with mod snapshot, restore anytime
+- **World save backup** — Back up world saves and restore them anytime
 - **Update check & in-app update** — Detects new GitHub releases. AppImage installs update in place (SHA256-verified) and relaunch; deb installs get pointed at the releases page for a manual download.
 
 ### User Experience
 - **Multi-language** — 繁體中文, English, 日本語, 한국어, Русский, Deutsch, Français
 - **6 theme presets** — Ember, Crimson, Toxic, Frost, Violet, Gold with Dark / Light mode
 - **Logging** — Operations logged to `~/.config/hzmm-manager/hzmm.log`
+- **Report a problem** — Send your system info and the recent HZMM log to the author from Settings, from an install or update error, or from the error box when HZMM can't start. You see everything before it's sent and can untick any part; your user name and home folder are masked out
 
 ## Download
 

@@ -30,6 +30,9 @@
             and becomes the logo.
          3. A liquid wave opens the backdrop from the logo out past the far
             corner onto the interface, and the logo flies onto the sidebar.
+         That is the full version, played the first time each version
+         starts; later launches play the short one ("short", from splash.js):
+         the logo stands formed from the first frame and only step 3 plays.
          Everything that moves is a transform, an opacity or the clip; the
          interface's own animations are held while the splash is up, so the
          GPU has nothing else to draw. The clip is drawn in the logo's own
@@ -103,6 +106,14 @@
         display: flex; flex-direction: column; align-items: center;
         transform: translateY(-3vh);
       }
+      /* The short version: the logo, its halo and the wordmark stand in
+         place from the first frame; no droplets. The loading line still
+         fades in if loading takes long. Before the handoff rules on purpose:
+         they fade these out in both versions. */
+      #splash-screen.short #splash-drips { display: none; }
+      #splash-screen.short #splash-logo { opacity: 1; }
+      #splash-screen.short #splash-halo { animation: none; opacity: 1; transform: none; }
+      #splash-screen.short #splash-name, #splash-screen.short #splash-sub { animation: none; opacity: 1; translate: 0 0; transition: none; }
       #splash-screen.handoff #splash-halo,
       #splash-screen.handoff #splash-name,
       #splash-screen.handoff #splash-sub,

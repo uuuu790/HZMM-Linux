@@ -204,7 +204,8 @@ function NexusModCardImpl({ mod, t, onClick, onQuickInstall, installing, install
 // actually paints has changed. Callbacks (onClick / onQuickInstall) are ignored
 // because NexusTab recreates them per render but their behavior is stable per
 // mod — the closures just capture the latest mod object. Re-running them on
-// stale refs is fine; they read nothing that mutates between renders.
+// stale refs is fine; they read nothing that mutates between renders (the
+// game-running guard they go through reads the game's state when called).
 export default memo(NexusModCardImpl, (prev, next) => (
   prev.mod === next.mod &&
   prev.t === next.t &&

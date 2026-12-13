@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Search, RefreshCw, ExternalLink, DownloadCloud, Crown, Key, Flame, Clock, Sparkles, TrendingUp, X } from 'lucide-react';
+import { Search, RefreshCw, ExternalLink, DownloadCloud, Crown, Key, Flame, Clock, Sparkles, TrendingUp, X, PackageCheck } from 'lucide-react';
 import NexusModCard from '../common/NexusModCard';
 import NexusModCardSkeleton from '../common/NexusModCardSkeleton';
 import NexusModDetailModal from '../modals/NexusModDetailModal';
 import NexusFileSelectModal from '../modals/NexusFileSelectModal';
 import { isSelfMod } from '../../utils/nexus-self';
+import { showErrorToast } from '../../utils/error-toast';
 
 // ============================================================
 // Sort segments — map to V2 nexus:list-mods sort enum values.
@@ -40,7 +41,7 @@ function GateCard({ icon: Icon, title, description, cta, onCta, iconColor }) {
 // ============================================================
 // Main browse UI
 // ============================================================
-function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettings }) {
+function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettings, guardGameRunning = (run) => run() }) {
   const [category, setCategory] = useState('latest_added');
   const [mods, setMods] = useState([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -50,6 +51,9 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const searchTimerRef = useRef(null);
+  // "Installed only": narrow the loaded list (browse or search) to mods that
+  // have a Nexus receipt — installed from here, or linked from the Library.
+  const [installedOnly, setInstalledOnly] = useState(false);
 
   const [selectedMod, setSelectedMod] = useState(null);
   const [installingModId, setInstallingModId] = useState(null);
@@ -195,6 +199,13 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
       addToast(t.nexusPremiumRequired, 'error');
       return;
     }
+    // Asked here while the game runs; a file picker this opens then installs
+    // without asking again (askedWhileRunning), or asks itself when the game
+    // started after it opened.
+    guardGameRunning((askedWhileRunning) => quickInstall(mod, askedWhileRunning));
+  };
+
+  const quickInstall = async (mod, askedWhileRunning) => {
     // Coerce to number for the IPC — backend guards with Number.isInteger
     // and V2 GraphQL isn't consistent about whether ID comes back as string
     // or number. (Previously only worked because Nexus happened to send ints.)
@@ -203,6 +214,7 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
     // Probe the file list first. One Main file → backend picks it (same
     // as the old "install latest" behavior). Multiple → surface a picker
     // so the user can pick between Vanilla/Modded/compat variants etc.
+    let mainFiles;
     try {
       // IPC returns { ok, files } (not a bare array) — unwrap carefully.
       const filesRes = await window.api.nexus.getModFiles(modIdNum);
@@ -210,39 +222,53 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
         throw new Error(filesRes?.error || filesRes?.reason || 'fetch-files-failed');
       }
       const allFiles = Array.isArray(filesRes.files) ? filesRes.files : [];
-      const mainFiles = allFiles.filter(f => f.category_id === 1);
-
-      if (mainFiles.length > 1) {
-        // Sort newest-first so the likely "latest" candidate is on top.
-        mainFiles.sort((a, b) => {
-          const ta = typeof a.uploaded_timestamp === 'string'
-            ? Date.parse(a.uploaded_timestamp)
-            : (a.uploaded_timestamp || 0) * 1000;
-          const tb = typeof b.uploaded_timestamp === 'string'
-            ? Date.parse(b.uploaded_timestamp)
-            : (b.uploaded_timestamp || 0) * 1000;
-          return tb - ta;
-        });
-        setInstallingModId(null);
-        setFilePicker({ mod, files: mainFiles });
-        return;
-      }
-
-      // 0 or 1 Main file → let the backend's resolver do its thing
-      // (which also handles the "fall back to any file if no Main" case).
-      await window.api.nexus.installMod(modIdNum);
-      addToast(`${t.nexusInstalledToast}: ${mod.name}`, 'success');
-      refreshInstalledSet();
+      mainFiles = allFiles.filter(f => f.category_id === 1);
     } catch (err) {
-      addToast(`${t.nexusInstallFailedToast}: ${err?.message || err}`, 'error');
-    } finally {
+      showErrorToast(addToast, t, t.nexusInstallFailedToast, err?.message || err);
       setInstallingModId(null);
       setDownloadProgress(null);
+      return;
     }
+
+    if (mainFiles.length > 1) {
+      // Sort newest-first so the likely "latest" candidate is on top.
+      mainFiles.sort((a, b) => {
+        const ta = typeof a.uploaded_timestamp === 'string'
+          ? Date.parse(a.uploaded_timestamp)
+          : (a.uploaded_timestamp || 0) * 1000;
+        const tb = typeof b.uploaded_timestamp === 'string'
+          ? Date.parse(b.uploaded_timestamp)
+          : (b.uploaded_timestamp || 0) * 1000;
+        return tb - ta;
+      });
+      setInstallingModId(null);
+      setFilePicker({ mod, files: mainFiles, askedWhileRunning: !!askedWhileRunning });
+      return;
+    }
+
+    // 0 or 1 Main file → let the backend's resolver do its thing
+    // (which also handles the "fall back to any file if no Main" case).
+    const install = async () => {
+      setInstallingModId(modIdNum);
+      try {
+        await window.api.nexus.installMod(modIdNum);
+        addToast(`${t.nexusInstalledToast}: ${mod.name}`, 'success');
+        refreshInstalledSet();
+      } catch (err) {
+        showErrorToast(addToast, t, t.nexusInstallFailedToast, err?.message || err);
+      } finally {
+        setInstallingModId(null);
+        setDownloadProgress(null);
+      }
+    };
+    if (askedWhileRunning) return install();
+    // The lookup took a moment: a game started meanwhile is asked about now.
+    setInstallingModId(null);
+    guardGameRunning(() => install());
   };
 
   // Called by NexusFileSelectModal when the user picks a specific Main file.
-  const handlePickedFileInstall = async (file) => {
+  const handlePickedFileInstall = (file) => {
     if (!filePicker || installingFileId) return;
     if (noKey) {
       addToast(t.nexusNoKeyInstall, 'error');
@@ -252,19 +278,23 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
       addToast(t.nexusPremiumRequired, 'error');
       return;
     }
-    const { mod } = filePicker;
-    setInstallingFileId(file.file_id);
-    try {
-      await window.api.nexus.installFile(Number(mod.modId), file.file_id);
-      addToast(`${t.nexusInstalledToast}: ${mod.name}`, 'success');
-      refreshInstalledSet();
-      setFilePicker(null);
-    } catch (err) {
-      addToast(`${t.nexusInstallFailedToast}: ${err?.message || err}`, 'error');
-    } finally {
-      setInstallingFileId(null);
-      setDownloadProgress(null);
-    }
+    const { mod, askedWhileRunning } = filePicker;
+    const install = async () => {
+      setInstallingFileId(file.file_id);
+      try {
+        await window.api.nexus.installFile(Number(mod.modId), file.file_id);
+        addToast(`${t.nexusInstalledToast}: ${mod.name}`, 'success');
+        refreshInstalledSet();
+        setFilePicker(null);
+      } catch (err) {
+        showErrorToast(addToast, t, t.nexusInstallFailedToast, err?.message || err);
+      } finally {
+        setInstallingFileId(null);
+        setDownloadProgress(null);
+      }
+    };
+    if (askedWhileRunning) install();
+    else guardGameRunning(install);
   };
 
   const openNexusSearch = () => {
@@ -326,6 +356,13 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
     endorsement_count: m.endorsements,
     contains_adult_content: m.adultContent,
   })), [mods]);
+
+  // The list holds the whole catalogue (the main process pages past Nexus's
+  // 80-per-request cap), so filtering it client-side finds every installed mod.
+  const visibleMods = useMemo(
+    () => (installedOnly ? adaptedMods.filter(m => installedSet.has(m.modId)) : adaptedMods),
+    [adaptedMods, installedOnly, installedSet]
+  );
 
   return (
     <div className="flex flex-col gap-4 animate-zoom-in duration-500">
@@ -409,7 +446,7 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
           - no-key: amber, clickable, jumps to Settings
           - non-premium (has key): amber, "install gated by Premium"
           - premium: amber crown + username */}
-      <div className="flex items-center gap-4 text-xs sm:text-[13px] font-bold tracking-widest uppercase text-slate-400 dark:text-slate-500">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs sm:text-[13px] font-bold tracking-widest uppercase text-slate-400 dark:text-slate-500">
         {noKey ? (
           <button
             onClick={goToSettings}
@@ -425,11 +462,26 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
         )}
         {!loading && !error && (
           <span>
-            {inSearchMode
-              ? t.nexusSearchResults?.replace('{n}', totalCount) || `${totalCount} results`
-              : t.nexusCountTotal?.replace('{n}', totalCount) || `${totalCount} mods`}
+            {installedOnly
+              ? t.nexusInstalledCount?.replace('{n}', visibleMods.length) || `${visibleMods.length} installed`
+              : inSearchMode
+                ? t.nexusSearchResults?.replace('{n}', totalCount) || `${totalCount} results`
+                : t.nexusCountTotal?.replace('{n}', totalCount) || `${totalCount} mods`}
           </span>
         )}
+        {/* Filter chip on the count line (not the top bar, which has no room
+            left at the default 1280px window): narrows the list to mods with
+            a Nexus receipt. */}
+        <button
+          onClick={() => setInstalledOnly(v => !v)}
+          aria-pressed={installedOnly}
+          title={t.nexusInstalledOnly}
+          className={`ml-auto flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-bold normal-case tracking-normal active:scale-95 transition-all duration-300 ${installedOnly ? 'text-white border-transparent' : 'bg-slate-100/80 dark:bg-slate-800/60 border-slate-200/50 dark:border-slate-700/50 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'}`}
+          style={installedOnly ? { backgroundColor: 'var(--accent-500)', boxShadow: '0 4px 14px rgba(var(--accent-rgb), 0.3)' } : undefined}
+        >
+          <PackageCheck className="w-3.5 h-3.5" />
+          {t.nexusInstalledOnly}
+        </button>
       </div>
 
       {/* Grid — crossfade between skeleton and real card layers.
@@ -443,11 +495,19 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
           <p className="text-sm text-slate-500 dark:text-slate-400">{t.nexusNetworkError}</p>
           <p className="text-xs text-slate-400 dark:text-slate-500 mt-1 font-mono">{error}</p>
         </div>
-      ) : (gateOpen && adaptedMods.length === 0) ? (
-        <div className="flex flex-col items-center justify-center py-24 text-slate-400 dark:text-slate-500 animate-slide-up" style={{ animationDuration: '400ms' }}>
-          <Search className="w-10 h-10 mb-3" style={{ animation: 'emptyBreath 3s ease-in-out infinite' }} />
-          <p className="text-sm">{t.nexusNoResults}</p>
-        </div>
+      ) : (gateOpen && visibleMods.length === 0) ? (
+        installedOnly ? (
+          <div className="flex flex-col items-center justify-center py-24 text-center px-8 text-slate-400 dark:text-slate-500 animate-slide-up" style={{ animationDuration: '400ms' }}>
+            <PackageCheck className="w-10 h-10 mb-3 ambient-loop" style={{ animation: 'emptyBreath 3s ease-in-out infinite' }} />
+            <p className="text-sm">{t.nexusNoInstalled}</p>
+            <p className="text-xs mt-1 max-w-md leading-relaxed">{t.nexusNoInstalledHint}</p>
+          </div>
+        ) : (
+          <div className="flex flex-col items-center justify-center py-24 text-slate-400 dark:text-slate-500 animate-slide-up" style={{ animationDuration: '400ms' }}>
+            <Search className="w-10 h-10 mb-3 ambient-loop" style={{ animation: 'emptyBreath 3s ease-in-out infinite' }} />
+            <p className="text-sm">{t.nexusNoResults}</p>
+          </div>
+        )
       ) : (
         <div style={{ display: 'grid', gridTemplateAreas: '"stack"' }}>
           {/* Real grid — rendered underneath the skeleton. Each card does its
@@ -455,13 +515,13 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
               By the time the skeleton's 150ms fade-out completes, the first
               few real cards are already sliding in, so there's never an
               empty frame during the swap. */}
-          {realMounted && adaptedMods.length > 0 && (
+          {realMounted && visibleMods.length > 0 && (
             <div
-              key={`grid:${category}:${debouncedQuery}`}
+              key={`grid:${category}:${debouncedQuery}:${installedOnly ? 'installed' : 'all'}`}
               className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4"
               style={{ gridArea: 'stack', contain: 'layout style' }}
             >
-              {adaptedMods.map((mod, i) => (
+              {visibleMods.map((mod, i) => (
                 <NexusModCard
                   key={mod.modId}
                   index={i}
@@ -513,6 +573,7 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
           installedSet={installedSet}
           installedList={installedList}
           onInstallComplete={refreshInstalledSet}
+          guardGameRunning={guardGameRunning}
         />
       )}
 
@@ -536,7 +597,7 @@ function BrowseUI({ t, lang, addToast, premiumName, isPremium, noKey, goToSettin
 // No-key + non-premium both enter browse mode (V2 GraphQL doesn't need
 // auth); the install button is what actually gates on Premium.
 // ============================================================
-export default function NexusTab({ t, lang, addToast, setActiveTab }) {
+export default function NexusTab({ t, lang, addToast, setActiveTab, guardGameRunning }) {
   const [state, setState] = useState({ loading: true });
   // Track mount status so the async validate() (which also fires from the
   // Retry button) never setStates after the tab unmounts. NexusTab is
@@ -608,5 +669,5 @@ export default function NexusTab({ t, lang, addToast, setActiveTab }) {
     );
   }
 
-  return <BrowseUI t={t} lang={lang} addToast={addToast} premiumName={state.name} isPremium={state.premium} noKey={!!state.noKey} goToSettings={() => setActiveTab('settings')} />;
+  return <BrowseUI t={t} lang={lang} addToast={addToast} premiumName={state.name} isPremium={state.premium} noKey={!!state.noKey} goToSettings={() => setActiveTab('settings')} guardGameRunning={guardGameRunning} />;
 }

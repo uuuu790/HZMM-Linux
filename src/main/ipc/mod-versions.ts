@@ -6,6 +6,7 @@
 // Pure fs + injected paths — no configStore/Electron — so unit tests drive
 // everything against temp dirs. IPC handlers live in nexus.ts.
 
+import crypto from 'crypto'
 import fs from 'fs'
 import path from 'path'
 import { assertSafeSegment } from '../services/path-safety'
@@ -32,6 +33,10 @@ interface ModVersionManifest {
   modVersion: string | null
   savedAt: number
   entries: VersionEntry[]
+  /** The Nexus file whose install replaced this version (written once that
+   *  install succeeded): a rollback takes that file's paks out, not those of
+   *  another file of the same mod page. Absent on snapshots made before 1.7.6. */
+  supersededBy?: number | null
 }
 
 // Locate a receipt-recorded PAK on disk in whatever form it currently has.
@@ -46,25 +51,21 @@ function findPakFile(paksPaths: string[] | null | undefined, name: string): { di
   return null
 }
 
-// Delete every on-disk variant (enabled/disabled) of a receipt PAK name.
-// Used by rollback to clear the current version before copying the archive in.
-export function removePakVariants(paksPaths: string[] | null | undefined, name: string): number {
-  let removed = 0
+// Every on-disk variant (`_P` or plain, enabled or disabled, in any paks dir)
+// of a receipt PAK name.
+function findPakVariants(paksPaths: readonly string[] | null | undefined, name: string): string[] {
+  const found: string[] = []
   for (const base of [`${name}_P.pak`, `${name}.pak`]) {
     for (const dir of paksPaths || []) {
       for (const variant of [base, `${base}.disabled`]) {
         const p = path.join(dir, variant)
-        if (!fs.existsSync(p)) continue
-        try {
-          fs.unlinkSync(p)
-          removed++
-        } catch (err) {
-          logger.warn(`mod-versions: could not remove ${variant}: ${(err as Error).message}`)
-        }
+        // Files only: a folder that happens to be named like the pak is not
+        // it, and must never be moved out (and deleted) in its place.
+        try { if (fs.statSync(p).isFile()) found.push(p) } catch { /* not there */ }
       }
     }
   }
-  return removed
+  return found
 }
 
 // Keep only the newest `keep` snapshots for one mod (dir names are epoch ms).
@@ -171,45 +172,205 @@ export function listModVersions(retentionRoot: string): Record<string, ModVersio
   return out
 }
 
-// Replace the mod's current files with an archived snapshot. Every name from
-// the manifest is re-validated (the retention dir is user-modifiable on disk).
-// Returns { modId, fileId, version, localMods } for the receipt rewrite.
-export function restoreArchivedVersion(
-  { paksPaths, ue4ssModsPath, primaryPaksPath }: PakLocations & { primaryPaksPath: string },
-  snapshotDir: string,
-): { modId: number; fileId: number | null; version: string | null; localMods: LocalModRef[] } {
-  // The retention dir is user-modifiable: every entry field is checked below.
-  const manifest: { modId: number; fileId?: number | null; modVersion?: string | null; entries?: unknown } =
-    JSON.parse(fs.readFileSync(path.join(snapshotDir, 'manifest.json'), 'utf-8'))
-  const localMods: LocalModRef[] = []
+// Once the install that replaced a snapshot's version has succeeded: note which
+// Nexus file that was. Best-effort — a snapshot without the note is matched to
+// its receipt by file names instead (selectReceiptForRollback).
+export function noteSnapshotSuccessor(snapshotDir: string, fileId: number | null): void {
+  if (fileId == null) return
+  const file = path.join(snapshotDir, 'manifest.json')
+  try {
+    const manifest: ModVersionManifest = JSON.parse(fs.readFileSync(file, 'utf-8'))
+    manifest.supersededBy = fileId
+    const tmp = `${file}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), 'utf-8')
+    fs.renameSync(tmp, file)
+  } catch (err) {
+    logger.warn(`mod-versions: could not note the successor of ${snapshotDir}: ${(err as Error).message}`)
+  }
+}
+
+/** One thing a snapshot puts back: a pak file, or a UE4SS mod folder. */
+interface SnapshotItem {
+  kind: ModType
+  name: string
+  /** PAK only: the file name it goes back under (may be `.disabled`). */
+  filename?: string
+  /** Where it is in the snapshot. */
+  src: string
+}
+
+export interface Snapshot {
+  modId: number
+  fileId: number | null
+  version: string | null
+  supersededBy: number | null
+  items: SnapshotItem[]
+  /** false when an entry the manifest lists could not be taken (its file is
+   *  not in the snapshot, its name does not pass): such a snapshot is not put
+   *  back — it would take the installed version out for part of an older one. */
+  complete: boolean
+}
+
+// A snapshot as it can be put back: every name from the manifest re-validated
+// (the retention dir is user-modifiable on disk), and only the entries whose
+// files are there.
+export function readSnapshot(snapshotDir: string): Snapshot {
+  const manifest: Partial<ModVersionManifest> = JSON.parse(fs.readFileSync(path.join(snapshotDir, 'manifest.json'), 'utf-8'))
+  const items: SnapshotItem[] = []
+  let complete = true
   for (const entry of (Array.isArray(manifest.entries) ? manifest.entries : []) as Array<Partial<VersionEntry> | null>) {
-    if (!entry || !entry.kind) continue
     try {
+      if (!entry || (entry.kind !== 'PAK' && entry.kind !== 'UE4SS')) throw new Error('not an entry of a known kind')
+      assertSafeSegment('modName', entry.name)
       if (entry.kind === 'PAK') {
         assertSafeSegment('filename', entry.filename)
-        assertSafeSegment('modName', entry.name)
+        if (!/\.pak(\.disabled)?$/i.test(entry.filename)) throw new Error('not a pak file name')
         const src = path.join(snapshotDir, 'paks', entry.filename)
-        if (!fs.existsSync(src)) continue
-        removePakVariants(paksPaths, entry.name)
-        fs.copyFileSync(src, path.join(primaryPaksPath, entry.filename))
-        localMods.push({ modType: 'PAK', name: entry.name })
-      } else if (entry.kind === 'UE4SS' && ue4ssModsPath) {
-        assertSafeSegment('modName', entry.name)
+        if (!fs.statSync(src).isFile()) throw new Error('its file is not in the snapshot')
+        items.push({ kind: 'PAK', name: entry.name, filename: entry.filename, src })
+      } else {
         const src = path.join(snapshotDir, 'ue4ss', entry.name)
-        if (!fs.existsSync(src)) continue
-        const dest = path.join(ue4ssModsPath, entry.name)
-        fs.rmSync(dest, { recursive: true, force: true })
-        copyDirSync(src, dest)
-        localMods.push({ modType: 'UE4SS', name: entry.name })
+        if (!fs.statSync(src).isDirectory()) throw new Error('its folder is not in the snapshot')
+        items.push({ kind: 'UE4SS', name: entry.name, src })
       }
     } catch (err) {
-      logger.warn(`mod-versions: restore skipped ${entry.name || entry.filename}: ${(err as Error).message}`)
+      complete = false
+      logger.warn(`mod-versions: snapshot entry ${String(entry?.name || entry?.filename)} left out: ${(err as Error).message}`)
     }
   }
   return {
-    modId: manifest.modId,
+    modId: manifest.modId as number,
     fileId: manifest.fileId ?? null,
     version: manifest.modVersion ?? null,
-    localMods,
+    supersededBy: typeof manifest.supersededBy === 'number' ? manifest.supersededBy : null,
+    items,
+    complete,
   }
+}
+
+export interface RollbackOptions {
+  /** A folder on the game's drive and OUTSIDE Content/Paks (the game mounts
+   *  every pak below that): the files in transit wait in a folder made here. */
+  stagingRoot: string
+  /** Receipt names of the paks of the version installed now: every on-disk
+   *  form of them makes way too — a load-order rename, or a new version that
+   *  renamed its pak, gave them names the snapshot's entries don't cover. */
+  currentPaks?: readonly string[]
+  /** The caller's own record of the change (the install receipt), written
+   *  while the outgoing files can still be put back: if it throws, the
+   *  rollback is undone like any other failure, so the files on disk and the
+   *  record never tell different stories. */
+  commit?: (restored: RolledBack) => void
+}
+
+export interface RolledBack {
+  modId: number
+  fileId: number | null
+  version: string | null
+  localMods: LocalModRef[]
+}
+
+// Replace the mod's current files with an archived snapshot — all of it, or
+// nothing. The saved version is first copied whole to a folder beside the
+// game; only then is what is installed now moved out of the way (moved, not
+// deleted) and the saved version moved in. Anything that fails on the way — a
+// full disk, a pak the running game holds, a dll it has loaded — puts every
+// moved file back and throws: the installed version and the snapshot are both
+// as they were, and the caller reports the failure instead of "rolled back".
+// Returns { modId, fileId, version, localMods } for the receipt rewrite (also
+// handed to `commit`, which runs before the outgoing files are let go).
+export function restoreArchivedVersion(
+  { paksPaths, ue4ssModsPath, primaryPaksPath }: PakLocations & { primaryPaksPath: string },
+  snapshotDir: string,
+  { stagingRoot, currentPaks = [], commit }: RollbackOptions,
+): RolledBack {
+  const snapshot = readSnapshot(snapshotDir)
+  if (snapshot.items.length === 0) throw new Error('This saved version holds nothing that can be put back')
+  // Part of a version is not a version: the installed one would make way for it.
+  if (!snapshot.complete) throw new Error('This saved version is incomplete (some of its files are missing) — nothing was changed')
+  if (!ue4ssModsPath && snapshot.items.some(item => item.kind === 'UE4SS')) throw new Error('UE4SS Mods folder not found')
+  const restored: RolledBack = {
+    modId: snapshot.modId,
+    fileId: snapshot.fileId,
+    version: snapshot.version,
+    localMods: snapshot.items.map(item => ({ modType: item.kind, name: item.name })),
+  }
+
+  const staging = path.join(stagingRoot, `_hzmm_rollback_${crypto.randomBytes(4).toString('hex')}`)
+  const incomingDir = path.join(staging, 'new')
+  const outgoingDir = path.join(staging, 'old')
+  const placed: string[] = []
+  const displaced: Array<{ from: string; to: string }> = []
+  try {
+    fs.mkdirSync(incomingDir, { recursive: true })
+    fs.mkdirSync(outgoingDir, { recursive: true })
+
+    // 1. The whole saved version, copied beside the game before anything live is touched.
+    const incoming = snapshot.items.map((item, i) => {
+      const at = path.join(incomingDir, `${i}_${item.filename || item.name}`)
+      if (item.kind === 'PAK') fs.copyFileSync(item.src, at)
+      else copyDirSync(item.src, at)
+      // ue4ssModsPath is set when there is a UE4SS item: checked above.
+      const dest = item.kind === 'PAK' ? path.join(primaryPaksPath, item.filename as string) : path.join(ue4ssModsPath as string, item.name)
+      return { at, dest, kind: item.kind }
+    })
+
+    // 2. What is installed now makes way.
+    const outgoing = new Map<string, string>()
+    const makesWay = (file: string): void => { outgoing.set(path.resolve(file).toLowerCase(), file) }
+    for (const name of [...currentPaks, ...snapshot.items.filter(item => item.kind === 'PAK').map(item => item.name)]) {
+      try { assertSafeSegment('modName', name) } catch { continue }
+      for (const file of findPakVariants(paksPaths, name)) makesWay(file)
+    }
+    for (const { dest, kind } of incoming) {
+      let there: fs.Stats | null = null
+      try { there = fs.statSync(dest) } catch { /* nothing in the way */ }
+      if (!there) continue
+      // Where a pak goes only a file makes way, where a mod folder goes only a
+      // folder: anything else under that name is not this mod's to move out.
+      if (kind === 'PAK' ? !there.isFile() : !there.isDirectory()) {
+        throw new Error(`${path.basename(dest)} is in the way and is not ${kind === 'PAK' ? 'a file' : 'a folder'} — nothing was changed`)
+      }
+      makesWay(dest)
+    }
+    for (const from of outgoing.values()) {
+      const to = path.join(outgoingDir, `${displaced.length}_${path.basename(from)}`)
+      fs.renameSync(from, to)
+      displaced.push({ from, to })
+    }
+
+    // 3. The saved version goes in.
+    for (const { at, dest } of incoming) {
+      fs.renameSync(at, dest)
+      placed.push(dest)
+    }
+
+    // 4. The caller's record, while everything can still go back.
+    if (commit) commit(restored)
+  } catch (err) {
+    let undone = true
+    for (const dest of placed.reverse()) {
+      try { fs.rmSync(dest, { recursive: true, force: true }) } catch { undone = false }
+    }
+    for (const { from, to } of displaced.reverse()) {
+      try {
+        fs.renameSync(to, from)
+      } catch (backErr) {
+        undone = false
+        logger.error(`mod-versions: could not put ${from} back (it is at ${to}): ${(backErr as Error).message}`)
+      }
+    }
+    if (!undone) {
+      // What could not go back has its only copy there: the folder stays.
+      throw new Error(`${(err as Error).message} — and not every file could be put back: what is missing is in ${staging}`)
+    }
+    try { fs.rmSync(staging, { recursive: true, force: true }) } catch { /* only copies of the snapshot are left in it */ }
+    throw err
+  }
+  try {
+    fs.rmSync(staging, { recursive: true, force: true })
+  } catch (err) {
+    logger.warn(`mod-versions: could not remove ${staging} (it holds the version that was rolled back from): ${(err as Error).message}`)
+  }
+  return restored
 }

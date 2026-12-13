@@ -1,4 +1,4 @@
-import { app, BrowserWindow, shell, ipcMain, Tray, Menu, nativeImage, screen, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, shell, ipcMain, Tray, Menu, nativeImage, screen, dialog, type IpcMainInvokeEvent } from 'electron'
 import { join } from 'path'
 import fs from 'fs'
 import windowStateKeeper from 'electron-window-state'
@@ -17,11 +17,13 @@ import { registerConflictsIpc } from './ipc/conflicts'
 import { registerNexusIpc } from './ipc/nexus'
 import { registerSteamWorkshopIpc } from './ipc/steam-workshop-ipc'
 import { registerNxmIpc, initNxmHandler, handleNxmUrl, findNxmUrlInArgv, ensureNxmRegistration } from './ipc/nxm'
+import { registerReportIpc, offerStartupFailureReport } from './ipc/report'
 import { cleanupStaleDownloadTemp } from './ipc/mods-download'
 import { cleanupStaleRollback } from './ipc/mods-install'
 import logger from './services/logger'
 import configStore from './services/config-store'
 import { mainText } from './services/main-text'
+import { prefetchLatestRelease } from './services/github-release'
 
 const is = { dev: !app.isPackaged }
 
@@ -83,6 +85,9 @@ let mainWindow: BrowserWindow | undefined
 let tray: Tray | null = null
 let ipcRegistered = false
 let isQuitting = false
+// Set once startup threw: the error / report dialogs are up and the app quits
+// after them, so a second launch meanwhile must not try to build a window.
+let startupFailed = false
 
 // NOTE: the parameter deliberately does NOT shadow the module-level
 // `mainWindow`. registerAllIpc runs once (guarded below), so every closure it
@@ -108,6 +113,7 @@ function registerAllIpc(win: BrowserWindow): void {
   registerNexusIpc(win)
   registerSteamWorkshopIpc()
   registerNxmIpc()
+  registerReportIpc(win)
 
   // Logger IPC
   ipcMain.handle('logger:get-path', () => logger.getPath())
@@ -227,7 +233,8 @@ function createWindow(): void {
     },
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      additionalArguments: [`--hzmm-dark=${darkMode ? 1 : 0}`],
+      // The splash's mode, and the version it plays in full once (preload).
+      additionalArguments: [`--hzmm-dark=${darkMode ? 1 : 0}`, `--hzmm-version=${app.getVersion()}`],
       // sandbox: true is Electron's secure default — it runs the renderer in an
       // OS-level sandbox so a renderer-side exploit (e.g. a Chromium bug) can't
       // directly touch the filesystem/OS. The preload only uses sandbox-safe
@@ -391,6 +398,7 @@ if (!gotSingleInstanceLock) {
   app.quit()
 } else {
   app.on('second-instance', (_event, commandLine) => {
+    if (startupFailed) return
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore()
       if (!mainWindow.isVisible()) mainWindow.show()
@@ -426,6 +434,11 @@ if (!gotSingleInstanceLock) {
     cleanupStaleDownloadTemp()
     cleanupStaleRollback()
 
+    // The UE4SS card compares with GitHub's latest release once the window is
+    // up (start-up itself waits on the disk alone, ue4ss:local-status): ask
+    // now, so the answer is usually in by then.
+    prefetchLatestRelease()
+
     createTray()
     createWindow()
 
@@ -435,7 +448,31 @@ if (!gotSingleInstanceLock) {
     if (coldNxmUrl && mainWindow) {
       mainWindow.webContents.once('did-finish-load', () => handleNxmUrl(coldNxmUrl))
     }
-  })
+  }).catch(reportStartupFailure)
+}
+
+// A throw during startup is otherwise an unhandled rejection: no window, no
+// message, the app just doesn't open — while the process lingers and every
+// later launch is handed to it. Say what failed and where the log is, offer
+// to send a problem report about it, then quit.
+async function reportStartupFailure(err: unknown): Promise<void> {
+  startupFailed = true
+  const detail = err instanceof Error ? (err.stack || err.message) : String(err)
+  logger.error(`Startup failed: ${detail}`)
+  let logPath = ''
+  try { logPath = logger.getPath() } catch { /* log dir unwritable — no path to show */ }
+  try {
+    await offerStartupFailureReport(detail, logPath)
+  } catch (reportErr) {
+    // The report flow itself broke: still say what failed before quitting.
+    logger.error(`Startup report failed: ${(reportErr as Error).message}`)
+    let lead = mainText('en').startupFailed
+    try { lead = mainText(currentLocale()).startupFailed } catch { /* config unreadable — English */ }
+    dialog.showErrorBox('HZMM Manager', [lead, detail, logPath].filter(Boolean).join('\n\n'))
+  } finally {
+    isQuitting = true
+    app.exit(1)
+  }
 }
 
 app.on('before-quit', () => {

@@ -1,4 +1,15 @@
 import { useState, useCallback } from 'react';
+import { reportToastOptions } from '../utils/report-bridge';
+
+// "Error invoking remote method 'x': Error: <message>" — keep the message.
+const reasonOf = (err) => String(typeof err === 'string' ? err : (err?.message ?? '')).replace(/^Error invoking remote method '[^']*':\s*(?:\w*Error:\s*)?/, '');
+
+/** A failed backup or restore: what failed and why, with "Report this problem". */
+function failureToast(addToast, t, what, err) {
+  const reason = reasonOf(err);
+  const text = what && reason ? `${what}: ${reason}` : (what || reason);
+  addToast(text, 'error', reportToastOptions(t, text));
+}
 
 export function useBackupHandlers({ addToast, showConfirm, t }) {
   const [backups, setBackups] = useState([]);
@@ -33,7 +44,7 @@ export function useBackupHandlers({ addToast, showConfirm, t }) {
       setBackups(Array.isArray(list) ? list : []);
     } catch (err) {
       console.error('Backup failed:', err);
-      addToast(t.toastBackupFailed || err.message, 'error');
+      failureToast(addToast, t, t.toastBackupFailed || 'Backup failed', err);
     } finally {
       setBackupLoading(false);
     }
@@ -50,12 +61,17 @@ export function useBackupHandlers({ addToast, showConfirm, t }) {
       try {
         await window.api.saves.restoreBackup(backupPath);
         addToast(t.toastRestoreSuccess, 'success');
-        const list = await window.api.saves.listBackups();
-        setBackups(Array.isArray(list) ? list : []);
       } catch (err) {
         console.error('Restore failed:', err);
-        addToast(err.message || 'Restore failed', 'error');
+        // The handler's own sentences say what happened to the saves.
+        failureToast(addToast, t, reasonOf(err) ? '' : 'Restore failed', err);
       }
+      // Either way the list has changed: a restore backs the current saves up
+      // first, and a restore that then fails names that backup.
+      try {
+        const list = await window.api.saves.listBackups();
+        setBackups(Array.isArray(list) ? list : []);
+      } catch { /* the list stays as it was */ }
     });
   }, [t, showConfirm, addToast]);
 

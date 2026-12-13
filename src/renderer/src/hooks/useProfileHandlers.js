@@ -2,7 +2,7 @@ import { useState, useCallback, useRef } from 'react';
 import { normalizeFilename, normalizeProfileFilenames, modIsInProfile } from './profile-utils.js';
 import { classifyProfileMods } from './profile-nexus-utils.js';
 
-export function useProfileHandlers({ addToast, showConfirm, closeConfirm, t, modules, persistSetting, refreshMods }) {
+export function useProfileHandlers({ addToast, showConfirm, closeConfirm, t, modules, persistSetting, refreshMods, guardGameRunning = (run) => run(false) }) {
   const [profiles, setProfiles] = useState([]);
   const [activeProfileId, setActiveProfileId] = useState(null);
   const [newProfileName, setNewProfileName] = useState('');
@@ -108,8 +108,7 @@ export function useProfileHandlers({ addToast, showConfirm, closeConfirm, t, mod
     );
   }, [modules, refreshMods, persistSetting, t, addToast]);
 
-  const handleApplyProfile = useCallback(async (profileId) => {
-    if (!window.api || applyingProfileId) return;
+  const applyProfileFlow = useCallback(async (profileId, askedWhileRunning) => {
     const profile = profiles.find(p => p.id === profileId);
     if (!profile) return;
 
@@ -123,61 +122,84 @@ export function useProfileHandlers({ addToast, showConfirm, closeConfirm, t, mod
       // "anyway" would enable zero of them — the modal hides that option then.
       const wantedCount = (profile.enabledModFilenames || []).map(normalizeFilename).filter(Boolean).length;
       const allMissing = missing.length >= wantedCount;
-      // Surface the modal; actual apply happens after the user chooses.
-      setImportModal({ profileId, missing, auto, manual, premium, allMissing });
+      // Surface the modal; actual apply happens after the user chooses — and
+      // asks then if the game started after this was asked (askedWhileRunning).
+      setImportModal({ profileId, missing, auto, manual, premium, allMissing, askedWhileRunning: !!askedWhileRunning });
       return;
     }
-    setApplyingProfileId(profileId);
-    try { await applyProfileNow(profile); }
-    catch (err) {
-      // Surface instead of letting the rejection vanish — a silent failure
-      // here leaves the profile half-applied with no feedback at all.
-      console.error('Profile apply failed:', err);
-      addToast(`${t.toastProfileApplyFailed || 'Failed to apply profile'}: ${err?.message || err}`, 'error');
-    }
-    finally { setApplyingProfileId(null); }
-  }, [applyingProfileId, profiles, modules, applyProfileNow, addToast, t]);
+    const apply = async () => {
+      setApplyingProfileId(profileId);
+      try { await applyProfileNow(profile); }
+      catch (err) {
+        // Surface instead of letting the rejection vanish — a silent failure
+        // here leaves the profile half-applied with no feedback at all.
+        console.error('Profile apply failed:', err);
+        addToast(`${t.toastProfileApplyFailed || 'Failed to apply profile'}: ${err?.message || err}`, 'error');
+      }
+      finally { setApplyingProfileId(null); }
+    };
+    // The Nexus check above takes a moment: a game started meanwhile is asked about now.
+    if (askedWhileRunning) return apply();
+    guardGameRunning(() => apply());
+  }, [profiles, modules, applyProfileNow, guardGameRunning, addToast, t]);
 
-  // Modal actions:
+  // Applying a profile switches mods on and off (and may download missing ones
+  // from Nexus): asked once up front while the game runs, like a Library switch.
+  const handleApplyProfile = useCallback((profileId) => {
+    if (!window.api || applyingProfileId) return;
+    if (!profiles.some(p => p.id === profileId)) return;
+    guardGameRunning((asked) => applyProfileFlow(profileId, asked));
+  }, [applyingProfileId, profiles, guardGameRunning, applyProfileFlow]);
+
+  // Modal actions. The modal may have stayed open while the game started: a
+  // choice made then asks first, unless the player already confirmed.
   const importDownloadAndApply = useCallback(async () => {
     const m = importModal;
     if (!m) return;
     const profile = profiles.find(p => p.id === m.profileId);
     if (!profile) { setImportModal(null); return; }
-    setImportDownloading(true);
-    // Collect mods whose pinned file was gone so we fell back to the latest main
-    // file — applied below, then surfaced as a warning so the user knows those
-    // versions may differ from what the profile originally captured.
-    const drifted = [];
-    try {
-      let i = 0;
-      for (const s of m.auto) {
-        i += 1;
-        setImportProgress({ current: i, total: m.auto.length, name: s.displayName });
-        try {
-          const res = await window.api.nexus.installFile(s.modId, s.fileId, s.version || undefined, true);
-          if (res?.fellBackToLatest) drifted.push(s.displayName);
-        } catch { /* leave it for manual; continue the rest */ }
+    const run = async () => {
+      setImportDownloading(true);
+      // Collect mods whose pinned file was gone so we fell back to the latest main
+      // file — applied below, then surfaced as a warning so the user knows those
+      // versions may differ from what the profile originally captured.
+      const drifted = [];
+      try {
+        let i = 0;
+        for (const s of m.auto) {
+          i += 1;
+          setImportProgress({ current: i, total: m.auto.length, name: s.displayName });
+          try {
+            const res = await window.api.nexus.installFile(s.modId, s.fileId, s.version || undefined, true);
+            if (res?.fellBackToLatest) drifted.push(s.displayName);
+          } catch { /* leave it for manual; continue the rest */ }
+        }
+        await refreshMods();
+        await applyProfileNow(profile);
+      } finally {
+        setImportDownloading(false);
+        setImportProgress(null);
+        setImportModal(null);
       }
-      await refreshMods();
-      await applyProfileNow(profile);
-    } finally {
-      setImportDownloading(false);
-      setImportProgress(null);
-      setImportModal(null);
-    }
-    if (drifted.length > 0) {
-      addToast(`${t.toastProfileVersionDrift}${drifted.join(', ')}`, 'warning');
-    }
-  }, [importModal, profiles, refreshMods, applyProfileNow, addToast, t]);
+      if (drifted.length > 0) {
+        addToast(`${t.toastProfileVersionDrift}${drifted.join(', ')}`, 'warning');
+      }
+    };
+    if (m.askedWhileRunning) return run();
+    guardGameRunning(() => run());
+  }, [importModal, profiles, refreshMods, applyProfileNow, addToast, t, guardGameRunning]);
 
   const importApplyAnyway = useCallback(async () => {
     const m = importModal;
-    setImportModal(null);
     if (!m) return;
-    const profile = profiles.find(p => p.id === m.profileId);
-    if (profile) await applyProfileNow(profile);
-  }, [importModal, profiles, applyProfileNow]);
+    const run = async () => {
+      setImportModal(null);
+      const profile = profiles.find(p => p.id === m.profileId);
+      if (profile) await applyProfileNow(profile);
+    };
+    if (m.askedWhileRunning) return run();
+    guardGameRunning(() => run());
+  }, [importModal, profiles, applyProfileNow, guardGameRunning]);
 
   // Cancel: close the modal without applying anything (X / backdrop / Escape).
   const closeImportModal = useCallback(() => {

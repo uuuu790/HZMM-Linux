@@ -60,6 +60,12 @@ export interface NexusModFile {
   file_name: string
   total_downloads: number
   unique_downloads: number
+  /**
+   * V2 `groupId`: Nexus's file-update group. Every version an author uploads
+   * as an update of the same file shares it, whatever the file is named.
+   * Absent on fixtures / older payloads.
+   */
+  group_id?: number | null
 }
 
 // ---------------------------------------------------------------------------
@@ -87,6 +93,9 @@ export interface LocalModRef {
 export interface VanillaEntry {
   type: ModType
   filename: string
+  /** UE4SS only: false when the mod was on through mods.txt / mods.json alone
+   *  and had no enabled.txt — the restore then makes none. */
+  marker?: boolean
 }
 
 // Every key the app reads or writes, with the shape the app stores under it.
@@ -111,11 +120,15 @@ export interface ConfigSchema {
   /** Mods a vanilla launch disabled, re-enabled once the game exits. */
   vanillaLaunchRestore: { entries: VanillaEntry[]; at: number } | null
   minimizeToTray: boolean
+  /** The user's start-with-Windows choice, re-applied on launch (the exe may have moved). */
+  autoStart: boolean
   uiZoom: number
   themeId: string
   darkMode: boolean
   skipInstallPreview: boolean
   windowState: unknown
+  /** Modified time of an update-failed.txt the player was told about but that could not be deleted. */
+  updateFailureNotedAt: number
 }
 
 export type ConfigKey = keyof ConfigSchema
@@ -221,6 +234,12 @@ export interface PreviewResult {
 export interface PakConflict {
   resource: string
   mods: string[]
+  /** Folder of each entry of `mods` under Content/Paks ('' = the Paks root). */
+  dirs?: string[]
+  /** The pak the game actually loads `resource` from (last in mount order). */
+  winner?: string
+  /** Paks a load-order rename can make win (never the winner itself). */
+  canWin?: string[]
 }
 
 /** mod folder → (config relative path → file text). */
@@ -239,6 +258,10 @@ export interface ModVersionInfo {
   version: string | null
   fileId: number | null
   savedAt: number
+  /** File names of the Library rows this version can be rolled back from: the
+   *  rows of the installed file it was replaced by. Empty when no installed
+   *  file is its successor (or it cannot be told which one is). */
+  appliesTo?: string[]
 }
 
 /** A profile mod traced back to the Nexus receipt it was installed from. */
@@ -254,6 +277,9 @@ export interface ModSource {
 export interface InstallError extends Error {
   installed?: InstalledArchive[]
   backupRetained?: string
+  /** A move across drives that failed and could not be undone: where the whole
+   *  copy of what it was moving still is (see moveAcrossVolume). */
+  copyKeptAt?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +297,7 @@ export interface Ue4ssModsJsonEntry {
 // ---------------------------------------------------------------------------
 
 export interface SaveFileInfo {
+  /** The file's path from the save folder, '/' between segments: `Save_w.sav`, or `w/Save_w.sav` inside the world's own folder. */
   filename: string
   size: number
 }
@@ -295,10 +322,13 @@ export interface BackupInfo {
 
 /** What ue4ss:status reports. `version` 'manual' = installed from a local zip. */
 export interface Ue4ssStatus {
-  status: 'uninstalled' | 'installed' | 'update'
+  /** 'repair': UE4SS.dll is there but its Mods folder, or the shared Lua libraries in it, are gone. */
+  status: 'uninstalled' | 'installed' | 'update' | 'repair'
   version: string | null
   publishedAt?: string | null
   structure?: 'experimental' | 'legacy'
+  /** status 'repair': the Mods folder itself, or only Mods/shared. */
+  missing?: 'mods' | 'shared'
   latestVersion?: string
 }
 
@@ -384,4 +414,21 @@ export interface SupportedLocale {
   code: string
   /** The language's own name (endonym). */
   name: string
+}
+
+// ---------------------------------------------------------------------------
+// Problem reports (see ipc/report.ts, services/report-format.ts)
+// ---------------------------------------------------------------------------
+
+/** The parts of a problem report, in the order the player sees them. */
+export type ReportSectionKey = 'context' | 'app' | 'hw' | 'disk' | 'av' | 'game' | 'mods' | 'log'
+
+/** Where the player opened the report from. */
+export type ReportSource = 'settings' | 'error-toast' | 'startup-error'
+
+/** report:collect — everything the report would send, for the player to review. */
+export interface ReportPreview {
+  /** Hands the same collected data back to report:send / report:save. */
+  token: string
+  sections: Array<{ key: ReportSectionKey; text: string }>
 }

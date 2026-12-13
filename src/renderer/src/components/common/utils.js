@@ -13,6 +13,14 @@ export function formatCount(n) {
   return String(n)
 }
 
+// A release version as the player reads it: one leading "v", whether or not
+// the tag it came from ("v1.7.4") already has it.
+export function versionLabel(version) {
+  const text = String(version ?? '').trim()
+  if (!text) return ''
+  return /^v/i.test(text) ? text : `v${text}`
+}
+
 export function formatDate(unixSeconds) {
   if (!unixSeconds) return '—'
   return new Date(unixSeconds * 1000).toLocaleDateString()

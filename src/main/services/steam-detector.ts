@@ -1,4 +1,4 @@
-import { join, resolve, sep } from 'path'
+import { join, relative, resolve, sep } from 'path'
 import fs from 'fs'
 import os from 'os'
 import { net } from 'electron'
@@ -115,6 +115,18 @@ function isSteamGame(gamePath: string | null | undefined): boolean {
   return false
 }
 
+// Whether a folder is a HumanitZ install: it holds the game's content folder,
+// <folder>/HumanitZ/Content. An exe in the folder says nothing — a downloads
+// folder has one too, and taken for the game it had mods "installed" into it
+// and its exe started by Launch.
+function isGameFolder(gamePath: string): boolean {
+  try {
+    return fs.statSync(join(gamePath, 'HumanitZ', 'Content')).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 function getPaksPath(gamePath: string): string | null {
   // UE4 mod loader path is identical under Proton — Wine maps the Windows
   // path layout 1:1 onto the Linux filesystem inside the game directory.
@@ -129,8 +141,12 @@ function getPaksPath(gamePath: string): string | null {
     if (fs.existsSync(p)) return p
   }
 
-  const defaultPaks = join(gamePath, 'HumanitZ', 'Content', 'Paks')
-  if (fs.existsSync(gamePath)) {
+  // Fallback: 在正確的 UE 結構下建立 Paks 目錄 — in a game folder only. A
+  // folder that isn't one (the game was moved or removed, or a wrong folder
+  // was set by an earlier version) gets no HumanitZ tree made in it: an
+  // install there would report success and reach no game.
+  if (isGameFolder(gamePath)) {
+    const defaultPaks = join(gamePath, 'HumanitZ', 'Content', 'Paks')
     fs.mkdirSync(defaultPaks, { recursive: true })
     return defaultPaks
   }
@@ -138,14 +154,79 @@ function getPaksPath(gamePath: string): string | null {
   return null
 }
 
-function getAllPaksPaths(gamePath: string): string[] {
-  const candidates = [
-    join(gamePath, 'HumanitZ', 'Content', 'Paks', '~mods'),
+// The engine mounts every .pak anywhere under Content/Paks (UE4's pak search
+// walks subfolders), so a mod in Paks/mods/, Paks/LogicMods/ or a wrapper
+// folder inside ~mods is live in game. Scanning only ~mods and the Paks root
+// hid those mods from the Library — and from toggle, remove, conflicts and
+// vanilla launch, which all work through this list. The walk is bounded so an
+// unpacked asset tree dropped under Paks can't stall a scan.
+const PAKS_SUBDIR_MAX_DEPTH = 4
+const PAKS_SUBDIR_MAX_DIRS = 256
+
+function listSubdirs(root: string): string[] {
+  const out: string[] = []
+  const walk = (dir: string, depth: number): void => {
+    if (depth > PAKS_SUBDIR_MAX_DEPTH) return
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return // unreadable folder — skip it, keep the rest of the scan
+    }
+    // Dirent.isDirectory() is false for symlinks/junctions, so a link loop
+    // can't recurse forever.
+    const names = entries
+      .filter(e => e.isDirectory() && !e.name.startsWith('.'))
+      .map(e => e.name)
+      .sort()
+    for (const name of names) {
+      if (out.length >= PAKS_SUBDIR_MAX_DIRS) return
+      const full = join(dir, name)
+      out.push(full)
+      walk(full, depth + 1)
+    }
+  }
+  walk(root, 1)
+  return out
+}
+
+/** A folder that can hold pak mods, and where it sits under Content/Paks. */
+export interface PaksDir {
+  dir: string
+  /** Path relative to Content/Paks, '/'-separated; '' for the Paks root. */
+  rel: string
+}
+
+function listPaksDirs(gamePath: string): PaksDir[] {
+  // 掃描用：回傳所有存在的 Paks 路徑（含子資料夾），避免漏掉 mod。
+  // Order matters to callers that take the first match: ~mods, then the
+  // Paks root, then every other subfolder.
+  const roots = [
     join(gamePath, 'HumanitZ', 'Content', 'Paks'),
-    join(gamePath, 'Content', 'Paks', '~mods'),
     join(gamePath, 'Content', 'Paks')
   ]
-  return candidates.filter(p => fs.existsSync(p))
+  const result: PaksDir[] = []
+  const seen = new Set<string>()
+  const add = (dir: string, rel: string): void => {
+    // Case-sensitive: on Linux Paks/Mods and Paks/mods are two folders, and
+    // the game (through Wine) mounts the paks of both.
+    const key = resolve(dir)
+    if (seen.has(key)) return
+    seen.add(key)
+    result.push({ dir, rel })
+  }
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue
+    const tildeMods = join(root, '~mods')
+    if (fs.existsSync(tildeMods)) add(tildeMods, '~mods')
+    add(root, '')
+    for (const sub of listSubdirs(root)) add(sub, relative(root, sub).split(sep).join('/'))
+  }
+  return result
+}
+
+function getAllPaksPaths(gamePath: string): string[] {
+  return listPaksDirs(gamePath).map(d => d.dir)
 }
 
 function getGameExe(gamePath: string | null | undefined): string | null {
@@ -165,24 +246,37 @@ function getGameExe(gamePath: string | null | undefined): string | null {
   return exe ? join(gamePath, exe) : null
 }
 
-function getUe4ssModsPath(gamePath: string): string | null {
-  // Even under Proton the game's Binaries/Win64 directory exists exactly
-  // as on Windows — Wine doesn't relocate game-relative paths.
-  const candidates = [
-    join(gamePath, 'HumanitZ', 'Binaries', 'Win64', 'ue4ss', 'Mods'),
-    // Legacy/flat UE4SS layout: UE4SS.dll + Mods/ directly in Binaries/Win64.
-    // checkUe4ssStatus reports this layout as "installed", so mod operations
-    // must be able to resolve it too — omitting it made the UE4SS tab say
-    // "installed" while every install/toggle failed with "not found".
-    join(gamePath, 'HumanitZ', 'Binaries', 'Win64', 'Mods'),
-    join(gamePath, 'ue4ss', 'Mods'),
-    join(gamePath, 'Mods')
-  ]
+// The folder holding UE4SS.dll: Win64/ue4ss in today's layout, Win64 itself in
+// the flat one UE4SS used before (3.0.x and older). null = no UE4SS core.
+function getUe4ssCoreDir(gamePath: string): string | null {
+  const win64 = join(gamePath, 'HumanitZ', 'Binaries', 'Win64')
+  for (const dir of [join(win64, 'ue4ss'), win64]) {
+    if (fs.existsSync(join(dir, 'UE4SS.dll'))) return dir
+  }
+  return null
+}
 
+// The Mods folder HZMM installs UE4SS mods into. With the core in
+// Win64/ue4ss (today's layout, as Windows installs it): the Mods folder beside
+// it and no other, as on Windows — a Mods folder of the other layout is never
+// loaded there. With the core in Win64: on Linux that is HZMM's own Proton
+// layout first — flattenUe4ssLayout (ue4ss.ts) moves UE4SS.dll up into Win64
+// and leaves the Mods folder at Win64/ue4ss/Mods — then a flat UE4SS installed
+// by hand, which keeps Win64/Mods. The order is the one Linux HZMM has always
+// used. null = no such folder.
+function getUe4ssModsPath(gamePath: string): string | null {
+  const win64 = join(gamePath, 'HumanitZ', 'Binaries', 'Win64')
+  const core = getUe4ssCoreDir(gamePath)
+  const candidates = core === join(win64, 'ue4ss')
+    ? [join(core, 'Mods')]
+    : core
+      ? [join(win64, 'ue4ss', 'Mods'), join(win64, 'Mods')]
+      // No UE4SS.dll (removed, or quarantined by an antivirus): still list the
+      // mods where they were.
+      : [join(win64, 'ue4ss', 'Mods'), join(win64, 'Mods'), join(gamePath, 'ue4ss', 'Mods'), join(gamePath, 'Mods')]
   for (const p of candidates) {
     if (fs.existsSync(p)) return p
   }
-
   return null
 }
 
@@ -293,10 +387,13 @@ async function getGameVersion(gamePath: string | null | undefined): Promise<Game
 
 export {
   detectGamePath,
+  isGameFolder,
   isSteamGame,
   getPaksPath,
   getAllPaksPaths,
+  listPaksDirs,
   getGameExe,
+  getUe4ssCoreDir,
   getUe4ssModsPath,
   getGameVersion,
   getGameVersionCached,

@@ -2,15 +2,15 @@ import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import fs from 'fs'
 import path from 'path'
 import configStore from '../services/config-store'
-import { getAllPaksPaths, getUe4ssModsPath } from '../services/steam-detector'
+import { getAllPaksPaths, getUe4ssModsPath, listPaksDirs } from '../services/steam-detector'
 import { extractZip, extractRar, extract7z, detectArchiveFormat } from '../services/archive'
 import { assertSafeSegment } from '../services/path-safety'
 import logger from '../services/logger'
-import { scanMods, isCacheValid, updateCacheState, invalidateCache, getCachedMods } from './mods-scan'
-import { syncUe4ssModRegistry, removeFromUe4ssModRegistry } from './mods-registry'
+import { scanMods, isCacheValid, updateCacheState, invalidateCache, getCachedMods, readLinkedPaks, readLinkedPaksOrNull } from './mods-scan'
+import { removeFromUe4ssModRegistry, isUe4ssModEnabled, setUe4ssModEnabled } from './mods-registry'
 import { installMods, serializeModWrite } from './mods-install'
 import { ALLOWED_MOD_HOSTS, isAllowedModUrl } from './mods-download'
-import { pickWinningName, renamePakEverywhere, buildOrderTargets, executeOrderRenames } from './mods-order'
+import { pakLoadKey, pickWinningNameAt, renamePakEverywhere, buildOrderTargets, executeOrderRenames } from './mods-order'
 import type { PreviewMod, PreviewResult, ScannedMod } from './types'
 
 // Re-export for external consumers (tests, etc.)
@@ -91,46 +91,33 @@ function registerModsIpc(mainWindow: BrowserWindow | null | undefined): void {
       const modDir = path.join(ue4ssModsPath, filename)
       if (!fs.existsSync(modDir)) throw new Error(`Mod folder not found: ${filename}`)
 
-      const enabledFile = path.join(modDir, 'enabled.txt')
-      const isEnabled = fs.existsSync(enabledFile)
+      // On or off as UE4SS sees it (marker or registry), and switched in both
+      // (mods.txt / mods.json kept in step with enabled.txt).
+      const isEnabled = isUe4ssModEnabled(ue4ssModsPath, filename)
+      setUe4ssModEnabled(ue4ssModsPath, filename, !isEnabled)
 
-      if (isEnabled) {
-        fs.unlinkSync(enabledFile)
-      } else {
-        fs.writeFileSync(enabledFile, '', 'utf-8')
-      }
-
-      // Sync mods.txt / mods.json
-      syncUe4ssModRegistry(ue4ssModsPath, filename, !isEnabled)
-
-      // Hybrid 連動：一起切換關聯的 PAK
-      const linkFile = path.join(modDir, '_hzmm_link.json')
-      if (fs.existsSync(linkFile)) {
-        try {
-          const { pakFiles: linkedPaks } = JSON.parse(fs.readFileSync(linkFile, 'utf-8'))
-          const allPaksPaths = getAllPaksPaths(gamePath)
-          for (const pakName of (linkedPaks || [])) {
-            const baseName = pakName.replace('.disabled', '')
-            // _hzmm_link.json is attacker-authorable (shipped inside a mod) —
-            // keep linked pak names a flat in-dir segment before touching fs.
-            try { assertSafeSegment('linkedPak', baseName) } catch { continue }
-            for (const pp of allPaksPaths) {
-              const enabledPath = path.join(pp, baseName)
-              const disabledPath = path.join(pp, baseName + '.disabled')
-              if (isEnabled && fs.existsSync(enabledPath)) {
-                // 要禁用 → .pak → .pak.disabled
-                fs.renameSync(enabledPath, disabledPath)
-                logger.info(`Hybrid PAK toggled: ${baseName} → disabled`)
-              } else if (!isEnabled && fs.existsSync(disabledPath)) {
-                // 要啟用 → .pak.disabled → .pak
-                fs.renameSync(disabledPath, enabledPath)
-                logger.info(`Hybrid PAK toggled: ${baseName} → enabled`)
-              }
+      // Hybrid 連動：一起切換關聯的 PAK. readLinkedPaks hands back checked
+      // names only — _hzmm_link.json is attacker-authorable (shipped inside a
+      // mod), and must never reach the game's own paks.
+      try {
+        const allPaksPaths = getAllPaksPaths(gamePath)
+        for (const baseName of readLinkedPaks(modDir)) {
+          for (const pp of allPaksPaths) {
+            const enabledPath = path.join(pp, baseName)
+            const disabledPath = path.join(pp, baseName + '.disabled')
+            if (isEnabled && fs.existsSync(enabledPath)) {
+              // 要禁用 → .pak → .pak.disabled
+              fs.renameSync(enabledPath, disabledPath)
+              logger.info(`Hybrid PAK toggled: ${baseName} → disabled`)
+            } else if (!isEnabled && fs.existsSync(disabledPath)) {
+              // 要啟用 → .pak.disabled → .pak
+              fs.renameSync(disabledPath, enabledPath)
+              logger.info(`Hybrid PAK toggled: ${baseName} → enabled`)
             }
           }
-        } catch (err) {
-          logger.warn(`Failed to toggle hybrid PAK: ${(err as Error).message}`)
         }
+      } catch (err) {
+        logger.warn(`Failed to toggle hybrid PAK: ${(err as Error).message}`)
       }
 
       invalidateCache()
@@ -180,18 +167,12 @@ function registerModsIpc(mainWindow: BrowserWindow | null | undefined): void {
           if (!fs.existsSync(linkFile)) continue
           const { pakFiles } = JSON.parse(fs.readFileSync(linkFile, 'utf-8'))
           if (!(pakFiles || []).some((p: string) => p.replace('.disabled', '') === baseName)) continue
-          const enabledFile = path.join(ue4ssModsPath2, dir, 'enabled.txt')
-          if (pakNowEnabled && !fs.existsSync(enabledFile)) {
-            fs.writeFileSync(enabledFile, '', 'utf-8')
-            // Keep mods.txt/mods.json in step with enabled.txt, exactly like
-            // the direct UE4SS toggle path above — otherwise the registry
-            // drifts out of sync with the linked mod's real enabled state.
-            syncUe4ssModRegistry(ue4ssModsPath2, dir, true)
-            logger.info(`Hybrid UE4SS toggled: ${dir} → enabled`)
-          } else if (!pakNowEnabled && fs.existsSync(enabledFile)) {
-            fs.unlinkSync(enabledFile)
-            syncUe4ssModRegistry(ue4ssModsPath2, dir, false)
-            logger.info(`Hybrid UE4SS toggled: ${dir} → disabled`)
+          // Marker and registry together, exactly like the direct UE4SS
+          // toggle path above — otherwise the registry drifts out of sync
+          // with the linked mod's real enabled state.
+          if (isUe4ssModEnabled(ue4ssModsPath2, dir) !== pakNowEnabled) {
+            setUe4ssModEnabled(ue4ssModsPath2, dir, pakNowEnabled)
+            logger.info(`Hybrid UE4SS toggled: ${dir} → ${pakNowEnabled ? 'enabled' : 'disabled'}`)
           }
         }
       } catch (err) {
@@ -210,8 +191,10 @@ function registerModsIpc(mainWindow: BrowserWindow | null | undefined): void {
   }))
 
   // --- Load order: make a pak win its conflict group ---
-  // UE mounts ~mods paks alphabetically, later wins. Rename the chosen pak
-  // with an escalating z<N>_ prefix so it sorts after every competitor, and
+  // UE mounts paks in the order of their path under Content/Paks, later wins.
+  // Rename the chosen pak with an escalating z<N>_ prefix so it sorts after
+  // every competitor — measured on the whole path, since a competitor in a
+  // later folder (~mods beats Paks/mods/) can't be overtaken by a rename — and
   // migrate every filename-keyed store (profiles / receipts / custom names /
   // hybrid links) in the same mutex task.
   ipcMain.handle('mods:make-pak-win', (_: IpcMainInvokeEvent, filename: unknown, competitors: unknown) => serializeModWrite(() => {
@@ -221,11 +204,19 @@ function registerModsIpc(mainWindow: BrowserWindow | null | undefined): void {
     const gamePath = configStore.get('gamePath')
     if (!gamePath) throw new Error('Game path not set')
 
-    const newFilename = pickWinningName(filename, competitors)
+    const paksDirs = listPaksDirs(gamePath)
+    const locate = (name: string) => paksDirs.find(d =>
+      fs.existsSync(path.join(d.dir, name)) || fs.existsSync(path.join(d.dir, `${name}.disabled`)))
+    const own = locate(filename)
+    if (!own) throw new Error(`PAK file not found: ${filename}`)
+    // A competitor that vanished meanwhile is measured as if beside this pak.
+    const rivalKeys = (competitors as string[]).map(c => pakLoadKey(locate(c)?.rel ?? own.rel, c))
+    const newFilename = pickWinningNameAt(filename, own.rel, rivalKeys)
+    if (newFilename === null) throw new Error('A competing mod sits in a folder the game loads later — renaming this file cannot make it win')
     if (newFilename === filename) return { filename, renamed: false }
 
     renamePakEverywhere(
-      { paksPaths: getAllPaksPaths(gamePath), ue4ssModsPath: getUe4ssModsPath(gamePath) },
+      { paksPaths: [own.dir], ue4ssModsPath: getUe4ssModsPath(gamePath) },
       filename,
       newFilename
     )
@@ -297,24 +288,40 @@ function registerModsIpc(mainWindow: BrowserWindow | null | undefined): void {
 
       const modDir = path.join(ue4ssModsPath, filename)
 
-      // Hybrid 連動：一起刪除關聯的 PAK
-      const linkFile = path.join(modDir, '_hzmm_link.json')
-      if (fs.existsSync(linkFile)) {
-        try {
-          const { pakFiles: linkedPaks } = JSON.parse(fs.readFileSync(linkFile, 'utf-8'))
-          const allPaksPaths = getAllPaksPaths(gamePath)
-          for (const pakName of (linkedPaks || [])) {
-            const baseName = pakName.replace('.disabled', '')
-            try { assertSafeSegment('linkedPak', baseName) } catch { continue }
-            for (const pp of allPaksPaths) {
-              const ep = path.join(pp, baseName)
-              const dp = path.join(pp, baseName + '.disabled')
-              if (fs.existsSync(ep)) { fs.unlinkSync(ep); logger.info(`Hybrid PAK removed: ${baseName}`); break }
-              if (fs.existsSync(dp)) { fs.unlinkSync(dp); logger.info(`Hybrid PAK removed: ${baseName}.disabled`); break }
-            }
+      // Hybrid 連動：一起刪除關聯的 PAK — except a pak another installed mod is
+      // linked to as well. A pack with several UE4SS mods links each of them to
+      // ALL of its paks: removing one of the mods used to take every pak with
+      // it and leave the others installed without theirs. The last mod linked
+      // to a pak takes it along.
+      try {
+        const stillNeeded = new Set<string>()
+        // Another mod's link that can't be read may name any of these paks:
+        // then none of them is deleted.
+        let unreadableLink: string | null = null
+        for (const dir of fs.readdirSync(ue4ssModsPath)) {
+          if (dir.toLowerCase() === filename.toLowerCase()) continue
+          const linked = readLinkedPaksOrNull(path.join(ue4ssModsPath, dir))
+          if (!linked) { unreadableLink = dir; continue }
+          for (const pak of linked) stillNeeded.add(pak.toLowerCase())
+        }
+        const allPaksPaths = getAllPaksPaths(gamePath)
+        for (const baseName of readLinkedPaks(modDir)) {
+          if (unreadableLink) {
+            logger.warn(`Hybrid PAK kept (the link file of ${unreadableLink} could not be read): ${baseName}`)
+            continue
           }
-        } catch (err) { logger.warn(`Failed to remove hybrid PAK: ${(err as Error).message}`) }
-      }
+          if (stillNeeded.has(baseName.toLowerCase())) {
+            logger.info(`Hybrid PAK kept (another mod is linked to it): ${baseName}`)
+            continue
+          }
+          for (const pp of allPaksPaths) {
+            const ep = path.join(pp, baseName)
+            const dp = path.join(pp, baseName + '.disabled')
+            if (fs.existsSync(ep)) { fs.unlinkSync(ep); logger.info(`Hybrid PAK removed: ${baseName}`); break }
+            if (fs.existsSync(dp)) { fs.unlinkSync(dp); logger.info(`Hybrid PAK removed: ${baseName}.disabled`); break }
+          }
+        }
+      } catch (err) { logger.warn(`Failed to remove hybrid PAK: ${(err as Error).message}`) }
 
       if (fs.existsSync(modDir)) {
         fs.rmSync(modDir, { recursive: true, force: true })
@@ -348,20 +355,22 @@ function registerModsIpc(mainWindow: BrowserWindow | null | undefined): void {
     const readmePath = path.join(configStore.getConfigDir(), 'readmes', `${modName}.txt`)
     if (fs.existsSync(readmePath)) { try { fs.unlinkSync(readmePath) } catch { /* readme cleanup is best-effort */ } }
 
-    // Hybrid 反向連動：刪 PAK 時也刪關聯的 UE4SS
+    // Hybrid 反向連動：刪 PAK 時也刪關聯的 UE4SS — when exactly one mod is
+    // linked to this pak (the mod the Library names in the confirmation). A
+    // pak several mods of a pack share takes none of them along: which one
+    // went used to be whichever folder came first, not the one that was named.
     const ue4ssModsPath2 = getUe4ssModsPath(gamePath)
     if (ue4ssModsPath2) {
       const baseName = filename.replace('.disabled', '')
       try {
-        for (const dir of fs.readdirSync(ue4ssModsPath2)) {
-          const linkFile = path.join(ue4ssModsPath2, dir, '_hzmm_link.json')
-          if (!fs.existsSync(linkFile)) continue
-          const { pakFiles } = JSON.parse(fs.readFileSync(linkFile, 'utf-8'))
-          if (!(pakFiles || []).some((p: string) => p.replace('.disabled', '') === baseName)) continue
-          fs.rmSync(path.join(ue4ssModsPath2, dir), { recursive: true, force: true })
-          removeFromUe4ssModRegistry(ue4ssModsPath2, dir)
-          logger.info(`Hybrid UE4SS removed: ${dir}`)
-          break
+        const linkedDirs = fs.readdirSync(ue4ssModsPath2)
+          .filter(dir => readLinkedPaks(path.join(ue4ssModsPath2, dir)).includes(baseName))
+        if (linkedDirs.length === 1) {
+          fs.rmSync(path.join(ue4ssModsPath2, linkedDirs[0]), { recursive: true, force: true })
+          removeFromUe4ssModRegistry(ue4ssModsPath2, linkedDirs[0])
+          logger.info(`Hybrid UE4SS removed: ${linkedDirs[0]}`)
+        } else if (linkedDirs.length > 1) {
+          logger.info(`Hybrid UE4SS kept (${linkedDirs.length} mods are linked to ${baseName}): ${linkedDirs.join(', ')}`)
         }
       } catch (err) { logger.warn(`Failed to remove hybrid UE4SS: ${(err as Error).message}`) }
     }

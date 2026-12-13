@@ -1,4 +1,5 @@
-import { Puzzle, Package, AlertTriangle, DownloadCloud, RefreshCw, CheckCircle, UploadCloud, ArrowUpCircle, ShieldCheck, Save, ChevronRight } from 'lucide-react'
+import { useEffect, useRef } from 'react'
+import { Puzzle, Package, AlertTriangle, DownloadCloud, RefreshCw, CheckCircle, UploadCloud, ArrowUpCircle, ShieldCheck, Save, ChevronRight, Wrench } from 'lucide-react'
 import AnimatedNumber from '../common/AnimatedNumber'
 
 // No backdrop-filter on cards in the scroller: see GlassCard.
@@ -26,6 +27,7 @@ export default function DashboardTab({
   ue4ssProgress,
   ue4ssVersion,
   isProcessing,
+  ue4ssCardCallout = false,
   handleUe4ssAction,
   handleUe4ssManualInstall,
   handleInstallWithPreview,
@@ -37,6 +39,12 @@ export default function DashboardTab({
   handleBackup,
   onOpenModules,
 }) {
+  // A toast sent the player here for UE4SS: make sure its card is on screen.
+  const ue4ssCardRef = useRef(null);
+  useEffect(() => {
+    if (ue4ssCardCallout) ue4ssCardRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [ue4ssCardCallout]);
+
   // Local-zip fallback entry: same subtle icon button in both actionable
   // states, tooltip carries the explanation.
   const manualInstallButton = (
@@ -53,11 +61,13 @@ export default function DashboardTab({
     <div className="flex flex-col gap-4 animate-zoom-in duration-500">
 
       {/* UE4SS Engine Status */}
-      <div className={`
+      <div ref={ue4ssCardRef} data-ue4ss-card className={`
         relative overflow-hidden border rounded-full py-4 px-6 md:px-8 flex items-center gap-5 shadow-sm transition-all duration-700 hover:shadow-md hover:-translate-y-0.5
+        ${ue4ssCardCallout ? 'animate-card-callout' : ''}
         ${isProcessing ? '' :
           ue4ssStatus === 'uninstalled' ? 'bg-white/60 dark:bg-slate-900/60 border-slate-200 dark:border-white/10' :
           ue4ssStatus === 'update' ? 'bg-amber-50/80 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800/50' :
+          ue4ssStatus === 'repair' ? 'bg-rose-50/80 dark:bg-rose-900/20 border-rose-200 dark:border-rose-800/50' :
           'bg-emerald-50/80 dark:bg-emerald-900/20 border-emerald-200 dark:border-emerald-800/50'
         }
       `}
@@ -67,6 +77,7 @@ export default function DashboardTab({
           ${isProcessing ? '' :
             ue4ssStatus === 'uninstalled' ? 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-400' :
             ue4ssStatus === 'update' ? 'bg-amber-100 dark:bg-amber-900/50 border-amber-200 dark:border-amber-700 text-amber-500 dark:text-amber-400' :
+            ue4ssStatus === 'repair' ? 'bg-rose-100 dark:bg-rose-900/50 border-rose-200 dark:border-rose-700 text-rose-500 dark:text-rose-400' :
             'bg-emerald-100 dark:bg-emerald-900/50 border-emerald-200 dark:border-emerald-700 text-emerald-500 dark:text-emerald-400'
           }
         `}
@@ -80,15 +91,18 @@ export default function DashboardTab({
             {!isProcessing && (
               <>
                 {ue4ssStatus === 'uninstalled' && <span className="flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0 transition-colors duration-700 shadow-inner">{t.notInstalled}</span>}
-                {ue4ssStatus === 'update' && <span className="flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-200 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 border border-amber-300/50 dark:border-amber-700 animate-pulse shrink-0 transition-colors duration-700"><AlertTriangle className="w-3 h-3" /> {t.updateAvailable}</span>}
+                {ue4ssStatus === 'update' && <span className="flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-200 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 border border-amber-300/50 dark:border-amber-700 animate-pulse ambient-loop shrink-0 transition-colors duration-700"><AlertTriangle className="w-3 h-3" /> {t.updateAvailable}</span>}
+                {ue4ssStatus === 'repair' && <span className="flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-200 dark:bg-rose-900/50 text-rose-800 dark:text-rose-300 border border-rose-300/50 dark:border-rose-700 shrink-0 transition-colors duration-700"><AlertTriangle className="w-3 h-3" /> {t.needsRepair}</span>}
                 {ue4ssStatus === 'installed' && <span className="flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-200 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300/50 dark:border-emerald-700 shrink-0 transition-colors duration-700 shadow-inner"><CheckCircle className="w-3 h-3" /> {t.installed}</span>}
               </>
             )}
           </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium truncate transition-colors duration-700">
+          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium truncate transition-colors duration-700"
+            title={!isProcessing && ue4ssStatus === 'repair' ? t.status_repair : undefined}>
             {isProcessing ? t.processing :
              ue4ssStatus === 'uninstalled' ? t.status_uninstalled :
-             ue4ssStatus === 'update' ? t.status_update : t.status_ok}
+             ue4ssStatus === 'update' ? t.status_update :
+             ue4ssStatus === 'repair' ? t.status_repair : t.status_ok}
           </p>
         </div>
 
@@ -116,6 +130,13 @@ export default function DashboardTab({
                 <>
                   {ue4ssVersion && <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 font-mono hidden md:block transition-colors duration-700">{ue4ssVersion}</span>}
                   <button onClick={handleUe4ssAction} className="flex items-center justify-center gap-2 px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold rounded-full transition-all duration-300 shadow-sm hover:shadow-[0_10px_15px_-3px_rgba(245,158,11,0.3)] whitespace-nowrap active:scale-95"><RefreshCw className="w-3.5 h-3.5" /> {t.update}</button>
+                  {manualInstallButton}
+                </>
+              )}
+              {/* A reinstall: brings back UE4SS's own Mods content, keeps the player's mods and settings. */}
+              {ue4ssStatus === 'repair' && (
+                <>
+                  <button onClick={handleUe4ssAction} className="flex items-center justify-center gap-2 px-4 py-2 bg-rose-500 hover:bg-rose-600 text-white text-xs font-bold rounded-full transition-all duration-300 shadow-sm hover:shadow-[0_10px_15px_-3px_rgba(244,63,94,0.3)] whitespace-nowrap active:scale-95"><Wrench className="w-3.5 h-3.5" /> {t.repair}</button>
                   {manualInstallButton}
                 </>
               )}

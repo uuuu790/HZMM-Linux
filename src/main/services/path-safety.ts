@@ -1,3 +1,4 @@
+import fs from 'fs'
 import path from 'path'
 
 // Extensions whose OS default association EXECUTES the file rather than opening
@@ -85,6 +86,33 @@ export function isPathWithin(parent: unknown, candidate: unknown): boolean {
     : resolvedParent + path.sep
 
   return resolvedCandidate.startsWith(parentWithSep)
+}
+
+// isPathWithin compares the paths as written. A folder junction or a symlink
+// inside `parent` leads somewhere else on disk all the same, so a write that
+// must not leave `parent` asks this too: where the path really is — through
+// the links of every folder of it that exists — has to be inside where
+// `parent` really is. false when either can't be resolved.
+export function isRealPathWithin(parent: string, candidate: string): boolean {
+  try {
+    const realParent = fs.realpathSync.native(parent)
+    // The file itself, and folders it would be created in, may not exist yet:
+    // resolve the deepest folder that does and put the rest back on.
+    let existing = path.resolve(candidate)
+    const rest: string[] = []
+    while (!fs.existsSync(existing)) {
+      const up = path.dirname(existing)
+      if (up === existing) return false
+      rest.unshift(path.basename(existing))
+      existing = up
+    }
+    const real = path.join(fs.realpathSync.native(existing), ...rest)
+    // Compared without case: Windows paths are, and realpath gives each side
+    // the case it has on disk.
+    return isPathWithin(realParent.toLowerCase(), real.toLowerCase())
+  } catch {
+    return false
+  }
 }
 
 // Join segments under `parent` and return the absolute path only if the

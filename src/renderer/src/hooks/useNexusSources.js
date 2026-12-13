@@ -1,10 +1,12 @@
 import { useState, useEffect, useCallback } from 'react';
 
-// filename → Nexus source lookups shared by the link ("claim") and rollback
-// features: which local mods already have a Nexus receipt, and which have an
-// archived previous version to roll back to.
+// filename → Nexus source lookups shared by the link ("claim"), "open on Nexus"
+// and rollback features: which local mods already have a Nexus receipt (and
+// for which Nexus mod id), and which have an archived previous version to roll
+// back to.
 export function useNexusSources({ modules }) {
-  const [linkedSet, setLinkedSet] = useState(() => new Set());
+  // filename (`.disabled` stripped) → Nexus mod id
+  const [linkedMap, setLinkedMap] = useState(() => new Map());
   const [rollbackMap, setRollbackMap] = useState(() => new Map());
 
   const refreshNexusSources = useCallback(async () => {
@@ -17,21 +19,24 @@ export function useNexusSources({ modules }) {
       ]);
       // matchSourcesToMods returns filenames with `.disabled` stripped — card
       // lookups must strip the same way.
-      const linked = new Set((sources || []).map(s => s.filename));
+      const linked = new Map((sources || []).map(s => [s.filename, s.modId]));
       const byMod = versions || {};
       const rb = new Map();
       for (const s of (sources || [])) {
         const list = byMod[String(s.modId)];
-        if (Array.isArray(list) && list.length > 0) {
-          rb.set(s.filename, { modId: s.modId, ...list[0] });
-        }
+        if (!Array.isArray(list)) continue;
+        // A mod page can have several files installed: a row offers the
+        // newest kept version that is its own file's (appliesTo, settled in
+        // the main process), not the page's newest whichever file it is of.
+        const own = list.find(v => !Array.isArray(v.appliesTo) || v.appliesTo.includes(s.filename));
+        if (own) rb.set(s.filename, { modId: s.modId, ...own });
       }
-      setLinkedSet(linked);
+      setLinkedMap(linked);
       setRollbackMap(rb);
     } catch { /* keep the last known lookups */ }
   }, [modules]);
 
   useEffect(() => { refreshNexusSources(); }, [refreshNexusSources]);
 
-  return { linkedSet, rollbackMap, refreshNexusSources };
+  return { linkedMap, rollbackMap, refreshNexusSources };
 }

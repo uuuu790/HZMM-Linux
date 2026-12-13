@@ -28,6 +28,8 @@ import type {
   NexusModFile,
   PakConflict,
   PreviewResult,
+  ReportPreview,
+  ReportSectionKey,
   RestoreSummary,
   SaveFileInfo,
   ScannedMod,
@@ -107,7 +109,7 @@ export interface GamePathCheck {
   valid: boolean
   /** 'not-game-folder' | 'path-not-found' | 'select-subfolder' when invalid. */
   reason?: string
-  /** For 'select-subfolder': the game folder found inside the chosen one. */
+  /** For 'select-subfolder': the game folder found just inside the chosen one, or above it. */
   suggestion?: string
 }
 
@@ -153,12 +155,13 @@ export interface NxmStatus {
   isDefault: boolean
 }
 
-/** One nxm:// install event, as the preload merges the four push channels. */
+/** One nxm:// install event, as the preload merges the five push channels. */
 export type NxmEvent =
   | ({ type: 'started' } & IpcEventMap['nxm:install-started'])
   | ({ type: 'done' } & IpcEventMap['nxm:install-done'])
   | ({ type: 'failed' } & IpcEventMap['nxm:install-failed'])
   | ({ type: 'wrong-game' } & IpcEventMap['nxm:wrong-game'])
+  | ({ type: 'confirm-game-running' } & IpcEventMap['nxm:confirm-game-running'])
 
 // ---------------------------------------------------------------------------
 // Channels
@@ -196,6 +199,7 @@ export interface IpcInvokeMap {
 
   // ue4ss
   'ue4ss:status': () => Ue4ssStatus
+  'ue4ss:local-status': () => Ue4ssStatus
   'ue4ss:install': () => { version: string }
   'ue4ss:update': () => { version: string }
   'ue4ss:install-from-file': () => { canceled: true } | { version: string }
@@ -240,6 +244,10 @@ export interface IpcInvokeMap {
   // nxm
   'nxm:get-status': () => NxmStatus
   'nxm:set-enabled': (enabled: boolean) => NxmStatus & { error?: string }
+  /** Answers nxm:confirm-game-running; false when that question is no longer pending. */
+  'nxm:answer-game-running': (requestId: string, proceed: boolean) => boolean
+  /** The nxm:confirm-game-running questions still unanswered (for a renderer that reloaded). */
+  'nxm:pending-game-running': () => Array<IpcEventMap['nxm:confirm-game-running']>
 
   // steam workshop (dev-only)
   'steam:browse': (opts?: WorkshopBrowseOptions | null) => WorkshopBrowseResult
@@ -252,6 +260,9 @@ export interface IpcInvokeMap {
   'app-update:download': (url?: string | null, expectedHash?: string | null) => { filePath: string | null }
   /** manual: true when it opened the releases page instead of swapping the AppImage. */
   'app-update:install': () => { manual: boolean; url?: string }
+  /** Always null on Linux: a failed AppImage swap rejects app-update:install
+   *  while the app is still open. Kept so the shared renderer asks the same way. */
+  'app-update:take-install-failure': () => string | null
 
   // conflicts / logger / locale
   'conflicts:scan': () => PakConflict[]
@@ -260,6 +271,14 @@ export interface IpcInvokeMap {
   'locale:get-supported': () => SupportedLocale[]
   'locale:get-preference': () => string
   'locale:set-preference': (code: string) => boolean
+
+  // problem reports
+  /** Gathers the report for review; context is the error message that prompted it. */
+  'report:collect': (source: 'settings' | 'error-toast', context?: string | null) => ReportPreview
+  /** Sends the ticked sections plus the note; resolves with the inbox's report id. */
+  'report:send': (token: string, include: ReportSectionKey[], note: string, nexusName: string) => { id: string }
+  /** Saves the same report as a text file; null when the player cancels the dialog. */
+  'report:save': (token: string, include: ReportSectionKey[], note: string, nexusName: string) => string | null
 
   // system
   'dialog:select-folder': () => string | null
@@ -286,6 +305,8 @@ export interface IpcEventMap {
   /** Percent 0–100, or -1 once when the total size is unknown. */
   'mods:download-progress': number
   'ue4ss:progress': number
+  /** An install found UE4SS's Mods folder gone and recreated it empty: UE4SS needs a repair. */
+  'ue4ss:needs-repair': { missing: 'mods' | 'shared' }
   'app-update:progress': number
   'game:running': boolean
   'game:vanilla-restored': { restored: number }
@@ -294,6 +315,8 @@ export interface IpcEventMap {
   /** error 'NEXUS_API_KEY_REQUIRED' when no API key is set. */
   'nxm:install-failed': { modId: number; error: string }
   'nxm:wrong-game': { game: string }
+  /** A link arrived while the game runs: ask the player, answer with nxm:answer-game-running. */
+  'nxm:confirm-game-running': { requestId: string; modId: number; fileId: number }
 }
 
 // ---------------------------------------------------------------------------
@@ -338,10 +361,12 @@ export interface HzmmApi {
   }
   ue4ss: {
     getStatus: InvokeMethod<'ue4ss:status'>
+    getLocalStatus: InvokeMethod<'ue4ss:local-status'>
     install: InvokeMethod<'ue4ss:install'>
     update: InvokeMethod<'ue4ss:update'>
     installFromFile: InvokeMethod<'ue4ss:install-from-file'>
     onProgress: Subscribe<IpcEventMap['ue4ss:progress']>
+    onNeedsRepair: Subscribe<IpcEventMap['ue4ss:needs-repair']>
   }
   game: {
     detectPath: InvokeMethod<'game:detect-path'>
@@ -386,6 +411,8 @@ export interface HzmmApi {
   nxm: {
     getStatus: InvokeMethod<'nxm:get-status'>
     setEnabled: InvokeMethod<'nxm:set-enabled'>
+    answerGameRunning: InvokeMethod<'nxm:answer-game-running'>
+    pendingGameRunning: InvokeMethod<'nxm:pending-game-running'>
     onEvent: Subscribe<NxmEvent>
   }
   steam: {
@@ -396,6 +423,7 @@ export interface HzmmApi {
     getVersion: InvokeMethod<'app-update:get-version'>
     download: InvokeMethod<'app-update:download'>
     install: InvokeMethod<'app-update:install'>
+    takeInstallFailure: InvokeMethod<'app-update:take-install-failure'>
     onProgress: Subscribe<IpcEventMap['app-update:progress']>
     /** Never fires on Linux (install errors reject the invoke instead); kept so
      *  the shared renderer subscribes the same way on both platforms. */
@@ -407,6 +435,11 @@ export interface HzmmApi {
   logger: {
     getPath: InvokeMethod<'logger:get-path'>
     readRecent: InvokeMethod<'logger:read-recent'>
+  }
+  report: {
+    collect: InvokeMethod<'report:collect'>
+    send: InvokeMethod<'report:send'>
+    save: InvokeMethod<'report:save'>
   }
   locale: {
     getSupported: InvokeMethod<'locale:get-supported'>

@@ -23,6 +23,7 @@ import NexusLinkModal from './components/modals/NexusLinkModal';
 import LogModal from './components/modals/LogModal';
 import PreviewModal from './components/modals/PreviewModal';
 import WorldSelectModal from './components/modals/WorldSelectModal';
+import ReportModal from './components/modals/ReportModal';
 
 // Tab components
 import DashboardTab from './components/tabs/DashboardTab';
@@ -39,12 +40,17 @@ import { useTheme } from './hooks/useTheme';
 import { useModHandlers } from './hooks/useModHandlers';
 import { useBackupHandlers } from './hooks/useBackupHandlers';
 import { useProfileHandlers } from './hooks/useProfileHandlers';
-import { useUpdateHandlers } from './hooks/useUpdateHandlers';
+import { useUpdateHandlers, useUpdateFailureNotice } from './hooks/useUpdateHandlers';
 import { useAppInit } from './hooks/useAppInit';
 import { useUpdateChecker } from './hooks/useUpdateChecker';
 import { useNxm } from './hooks/useNxm';
+import { useGameRunningGuard } from './hooks/useGameRunningGuard';
 import { useNexusSources } from './hooks/useNexusSources';
 import { useAmbientMotion } from './hooks/useAmbientMotion';
+import { setReportOpener, openReport } from './utils/report-bridge';
+import { setUe4ssCardOpener } from './utils/ue4ss-card-bridge';
+import { setNexusKeyOpener } from './utils/nexus-key-bridge';
+import { showErrorToast } from './utils/error-toast';
 
 // ==========================================
 // Main App Component
@@ -52,6 +58,19 @@ import { useAmbientMotion } from './hooks/useAmbientMotion';
 
 // Sidebar tab order — used to pick the tab-switch slide direction.
 const tabOrder = ['dashboard', 'modules', 'profiles', 'nexus', 'steamWorkshop', 'settings'];
+
+// The full splash has played to the end on screen: later launches of this
+// version play the short one (the preload decides from this).
+function rememberFullSplash() {
+  const launch = window.hzmmSplashLaunch;
+  if (launch?.mode !== 'full' || !launch.version || document.visibilityState !== 'visible') return;
+  try { localStorage.setItem('hzmm.splashFull', launch.version); } catch { /* storage unavailable: the full one plays again */ }
+}
+
+// How long a card stays pointed out after a toast's button sent the player to
+// it (the UE4SS Engine card, the Nexus API key): three pulses of
+// .animate-card-callout (appStyles.js).
+const CARD_CALLOUT_MS = 2800;
 
 export default function App() {
   // --- Language ---
@@ -110,7 +129,15 @@ export default function App() {
   // ==========================================
 
   const { toasts, addToast, dismissToast } = useToast();
-  const { confirmModal, showConfirm, closeConfirm } = useConfirmModal();
+  const { confirmModal, showConfirm, queueConfirm, closeConfirm } = useConfirmModal();
+
+  // Problem report dialog: { source, context } while open. Error toasts open
+  // it through report-bridge, Settings through openReport('settings').
+  const [reportRequest, setReportRequest] = useState(null);
+  useEffect(() => {
+    setReportOpener(setReportRequest);
+    return () => setReportOpener(null);
+  }, []);
 
   const persistSetting = useCallback((key, value) => {
     if (window.api) window.api.settings.set(key, value);
@@ -177,6 +204,11 @@ export default function App() {
     initVersion,
   } = useUpdateHandlers();
 
+  // True once the splash is gone (set by init below): startup notices wait for
+  // it so they show on the interface, in the player's language.
+  const [splashGone, setSplashGone] = useState(false);
+  useUpdateFailureNotice({ ready: splashGone, addToast, t });
+
   const [isGameRunningProxy, setIsGameRunningProxy] = useState(false);
 
   const clearActiveProfileRef = useRef(() => {});
@@ -222,6 +254,43 @@ export default function App() {
     initMods,
   } = modHandlers;
 
+  // A "this mod needs UE4SS" toast's button: the Home page, with the UE4SS
+  // Engine card pointed out for a moment. The timer lives here because the
+  // Home page remounts on every tab switch.
+  const [ue4ssCardCallout, setUe4ssCardCallout] = useState(false);
+  const ue4ssCalloutTimerRef = useRef(null);
+  useEffect(() => {
+    setUe4ssCardOpener(() => {
+      setActiveTab('dashboard');
+      setActiveModuleId(null);
+      setUe4ssCardCallout(true);
+      clearTimeout(ue4ssCalloutTimerRef.current);
+      ue4ssCalloutTimerRef.current = setTimeout(() => setUe4ssCardCallout(false), CARD_CALLOUT_MS);
+    });
+    return () => {
+      setUe4ssCardOpener(null);
+      clearTimeout(ue4ssCalloutTimerRef.current);
+    };
+  }, [setActiveModuleId]);
+
+  // The "set your Nexus API key first" toast's button: Settings, with the key's
+  // card pointed out the same way.
+  const [nexusKeyCallout, setNexusKeyCallout] = useState(false);
+  const nexusKeyCalloutTimerRef = useRef(null);
+  useEffect(() => {
+    setNexusKeyOpener(() => {
+      setActiveTab('settings');
+      setActiveModuleId(null);
+      setNexusKeyCallout(true);
+      clearTimeout(nexusKeyCalloutTimerRef.current);
+      nexusKeyCalloutTimerRef.current = setTimeout(() => setNexusKeyCallout(false), CARD_CALLOUT_MS);
+    });
+    return () => {
+      setNexusKeyOpener(null);
+      clearTimeout(nexusKeyCalloutTimerRef.current);
+    };
+  }, [setActiveModuleId]);
+
   const {
     gamePath, gameVersion,
     isGameRunning, launchState, detecting,
@@ -240,14 +309,17 @@ export default function App() {
     initGame,
   } = useAppInit({ addToast, t, refreshMods });
 
+  // Asks before Nexus installs / updates / profile applies while the game runs.
+  const guardGameRunning = useGameRunningGuard({ isGameRunning, showConfirm: queueConfirm, t });
+
   const {
     updateMap: modUpdateMap, updateCount: modUpdateCount, updatingModId, updateAllBusy, updateProgress: modUpdateProgress, updateAllProgress, handleUpdateMod, handleUpdateAll, runCheck: recheckUpdates,
-  } = useUpdateChecker({ nexusApiKey, addToast, t, refreshMods });
+  } = useUpdateChecker({ nexusApiKey, addToast, t, refreshMods, guardGameRunning });
 
-  const { nxmEnabled, handleSetNxmEnabled } = useNxm({ addToast, t, refreshMods, recheckUpdates });
+  const { nxmEnabled, handleSetNxmEnabled } = useNxm({ addToast, queueConfirm, t, refreshMods, recheckUpdates });
 
   // filename → Nexus source lookups (claim + rollback features)
-  const { linkedSet: nexusLinkedSet, rollbackMap, refreshNexusSources } = useNexusSources({ modules });
+  const { linkedMap: nexusLinkedMap, rollbackMap, refreshNexusSources } = useNexusSources({ modules });
   const [linkTarget, setLinkTarget] = useState(null);
   const handleLinkMod = useCallback((mod) => setLinkTarget(mod), []);
   const handleLinkedDone = useCallback(() => {
@@ -269,7 +341,7 @@ export default function App() {
           refreshNexusSources();
           recheckUpdates(true); // the newer version is available again — show the badge
         } catch (e) {
-          addToast(`${t.rollbackFailed || 'Rollback failed'}: ${e?.message || ''}`, 'error');
+          showErrorToast(addToast, t, t.rollbackFailed || 'Rollback failed', e?.message || '');
         }
       },
       'warning'
@@ -305,7 +377,7 @@ export default function App() {
     importModal, importDownloading, importProgress,
     importDownloadAndApply, importApplyAnyway, closeImportModal,
     initProfiles,
-  } = useProfileHandlers({ addToast, showConfirm, closeConfirm, t, modules, persistSetting, refreshMods });
+  } = useProfileHandlers({ addToast, showConfirm, closeConfirm, t, modules, persistSetting, refreshMods, guardGameRunning });
 
   clearActiveProfileRef.current = () => {
     if (activeProfileId !== null) {
@@ -423,12 +495,16 @@ export default function App() {
               setTimeout(() => {
                 document.documentElement.classList.remove('splash-handoff');
                 splash.remove();
+                setSplashGone(true);
+                rememberFullSplash();
               }, 720);
             });
           } else {
             splash.classList.add('exit');
-            setTimeout(() => splash.remove(), 650);
+            setTimeout(() => { splash.remove(); setSplashGone(true); }, 650);
           }
+        } else {
+          setSplashGone(true);
         }
       }
     }
@@ -571,6 +647,7 @@ export default function App() {
               handleImportFiles={handleImportFiles} addToast={addToast}
               ue4ssStatus={ue4ssStatus} ue4ssProgress={ue4ssProgress}
               ue4ssVersion={ue4ssVersion} isProcessing={isProcessing}
+              ue4ssCardCallout={ue4ssCardCallout}
               handleUe4ssAction={handleUe4ssAction}
               handleUe4ssManualInstall={handleUe4ssManualInstall}
               handleInstallWithPreview={handleInstallWithPreview}
@@ -616,7 +693,7 @@ export default function App() {
               updateAllBusy={updateAllBusy}
               updateAllProgress={updateAllProgress}
               nexusApiKey={nexusApiKey}
-              nexusLinkedSet={nexusLinkedSet}
+              nexusLinkedMap={nexusLinkedMap}
               onLinkMod={handleLinkMod}
               rollbackMap={rollbackMap}
               onRollbackMod={handleRollbackMod}
@@ -630,6 +707,7 @@ export default function App() {
               t={t} lang={lang} isDark={isDark}
               addToast={addToast}
               setActiveTab={setActiveTab}
+              guardGameRunning={guardGameRunning}
             />
             </Suspense>
           )}
@@ -674,6 +752,7 @@ export default function App() {
               gamePath={gamePath} detecting={detecting}
               handleDetectPath={handleDetectPath} handleBrowsePath={handleBrowsePath}
               handleConflictScan={handleConflictScan} handleOpenLogs={handleOpenLogs}
+              handleReportProblem={() => openReport('settings')}
               appVersion={appVersion} updateState={updateState}
               updateInfo={updateInfo} updateProgress={updateProgress}
               updateError={updateError}
@@ -687,6 +766,7 @@ export default function App() {
               handleDeleteBackup={handleDeleteBackup}
               nexusApiKey={nexusApiKey}
               handleSetNexusApiKey={handleSetNexusApiKey}
+              nexusKeyCallout={nexusKeyCallout}
               nxmEnabled={nxmEnabled}
               handleSetNxmEnabled={handleSetNxmEnabled}
               minimizeToTray={minimizeToTray}
@@ -763,6 +843,12 @@ export default function App() {
         loading={previewLoading}
         onConfirm={handleConfirmInstall}
         onDontShowAgain={() => handleSetSkipInstallPreview(true)}
+        t={t}
+      />
+
+      <ReportModal
+        request={reportRequest}
+        onClose={() => setReportRequest(null)}
         t={t}
       />
 

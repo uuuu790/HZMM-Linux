@@ -206,3 +206,66 @@ describe('capture → reinstall → restore round trip', () => {
     expect(fs.readFileSync(path.join(ue4ss, 'HybridMod', 'config.lua'), 'utf-8')).toBe('config = "USER"')
   })
 })
+
+// Review 2026-12-03 (Codex), finding 14: a mod switched on in mods.txt alone
+// (installed by hand, the usual way outside HZMM) is on, marker or not.
+describe('a mod enabled in the registry alone, across an update', () => {
+  const registry = (text) => fs.writeFileSync(path.join(ue4ss, 'mods.txt'), text, 'utf-8')
+  const readRegistry = () => fs.readFileSync(path.join(ue4ss, 'mods.txt'), 'utf-8')
+
+  it('is captured as enabled', () => {
+    makeUe4ssMod('HandMade', { enabled: false })
+    registry('HandMade : 1\nKeybinds : 1\n')
+    expect(captureModState(P(), [{ name: 'HandMade', modType: 'UE4SS' }])[0].enabled).toBe(true)
+    registry('HandMade : 0\nKeybinds : 1\n')
+    expect(captureModState(P(), [{ name: 'HandMade', modType: 'UE4SS' }])[0].enabled).toBe(false)
+  })
+
+  it('stays on when the new version ships an enabled.txt (it used to come out switched off)', () => {
+    makeUe4ssMod('HandMade', { enabled: false })
+    registry('HandMade : 1\nKeybinds : 1\n')
+    const state = captureModState(P(), [{ name: 'HandMade', modType: 'UE4SS' }])
+
+    // The update: the archive's folder lands with its own marker.
+    fs.writeFileSync(path.join(ue4ss, 'HandMade', 'enabled.txt'), '', 'utf-8')
+    const summary = restoreModState(P(), state)
+
+    expect(summary.enabledRestored).toBe(0)
+    expect(fs.existsSync(path.join(ue4ss, 'HandMade', 'enabled.txt'))).toBe(true)
+    expect(readRegistry()).toContain('HandMade : 1')
+  })
+
+  it('stays as it was when the new version ships no enabled.txt: on in the registry, no marker made for it', () => {
+    makeUe4ssMod('HandMade', { enabled: false })
+    registry('HandMade : 1\nKeybinds : 1\n')
+    const state = captureModState(P(), [{ name: 'HandMade', modType: 'UE4SS' }])
+
+    const summary = restoreModState(P(), state)
+
+    expect(summary.enabledRestored).toBe(0)
+    expect(fs.existsSync(path.join(ue4ss, 'HandMade', 'enabled.txt'))).toBe(false)
+    expect(readRegistry()).toBe('HandMade : 1\nKeybinds : 1\n')
+  })
+
+  it('a mod the player had switched off is off again after the update, in the registry too', () => {
+    makeUe4ssMod('Off', { enabled: false })
+    registry('Off : 0\nKeybinds : 1\n')
+    const state = captureModState(P(), [{ name: 'Off', modType: 'UE4SS' }])
+
+    fs.writeFileSync(path.join(ue4ss, 'Off', 'enabled.txt'), '', 'utf-8')
+    const summary = restoreModState(P(), state)
+
+    expect(summary.enabledRestored).toBe(1)
+    expect(fs.existsSync(path.join(ue4ss, 'Off', 'enabled.txt'))).toBe(false)
+    expect(readRegistry()).toContain('Off : 0')
+  })
+
+  it('a mod that was on stays on when the new version ships no marker and has no registry entry', () => {
+    makeUe4ssMod('Marked', { enabled: true })
+    const state = captureModState(P(), [{ name: 'Marked', modType: 'UE4SS' }])
+    fs.rmSync(path.join(ue4ss, 'Marked', 'enabled.txt'))
+    const summary = restoreModState(P(), state)
+    expect(summary.enabledRestored).toBe(1)
+    expect(fs.existsSync(path.join(ue4ss, 'Marked', 'enabled.txt'))).toBe(true)
+  })
+})

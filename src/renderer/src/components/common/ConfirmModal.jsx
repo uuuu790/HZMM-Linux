@@ -1,9 +1,20 @@
 import { useEffect, useRef } from 'react';
 import { Trash2, AlertTriangle } from 'lucide-react';
-import { useEscapeKey } from '../../hooks/useEscapeKey';
 
 const ConfirmModal = ({ isOpen, title, description, onConfirm, onCancel, t, confirmVariant = 'danger' }) => {
-  useEscapeKey(onCancel, isOpen);
+  // The dialog sits above every other modal, so Escape answers it alone: the
+  // capture-phase listener runs before the bubbling ones other modals close on,
+  // and stops the key there.
+  useEffect(() => {
+    if (!isOpen || typeof onCancel !== 'function') return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+      e.stopPropagation();
+      onCancel();
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+  }, [isOpen, onCancel]);
 
   // Move keyboard focus to the primary action (confirm) when the modal opens,
   // so keyboard / screen-reader users land inside the dialog.
@@ -15,7 +26,11 @@ const ConfirmModal = ({ isOpen, title, description, onConfirm, onCancel, t, conf
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center p-4 [-webkit-app-region:no-drag]" onClick={onCancel}>
+    // Above every other modal (z-90 / z-100): a question raised while one is
+    // open — an install picked in it, a Nexus link arriving — must be seen,
+    // since it takes the keyboard focus. Below toasts and the self-update
+    // overlay (z-200).
+    <div className="fixed inset-0 z-[150] flex items-center justify-center p-4 [-webkit-app-region:no-drag]" onClick={onCancel}>
       <div className="absolute inset-0 bg-black/30 dark:bg-black/50 backdrop-blur-sm animate-zoom-in duration-300" />
       <div
         onClick={(e) => e.stopPropagation()}

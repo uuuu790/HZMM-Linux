@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -115,5 +115,87 @@ describe('pruneAutoBackups', () => {
 
   it('returns 0 when the backup dir does not exist', () => {
     expect(pruneAutoBackups(path.join(root, 'nope'), 5)).toBe(0)
+  })
+})
+
+// Review 2026-12-03 (Codex), finding 14: a mod that is on through mods.txt
+// alone was skipped, so a "vanilla" launch still ran it.
+describe('vanilla launch and a mod enabled in the registry alone', () => {
+  const readRegistry = () => fs.readFileSync(path.join(ue4ss, 'mods.txt'), 'utf-8')
+
+  it('switches it off, and puts it back as it was: on in the registry, without a marker', () => {
+    makeUe4ssMod('HandMade', false)
+    makeUe4ssMod('Marked', true)
+    makeUe4ssMod('AlreadyOff', false)
+    fs.writeFileSync(path.join(ue4ss, 'mods.txt'), 'HandMade : 1\nMarked : 1\nAlreadyOff : 0\nKeybinds : 1\n', 'utf-8')
+
+    // The Library lists all three; the first two as on.
+    const entries = disableModsOnDisk(P(), [
+      { type: 'UE4SS', filename: 'HandMade', enabled: true },
+      { type: 'UE4SS', filename: 'Marked', enabled: true },
+      { type: 'UE4SS', filename: 'AlreadyOff', enabled: true },
+    ])
+
+    expect(entries).toEqual([
+      { type: 'UE4SS', filename: 'HandMade', marker: false },
+      { type: 'UE4SS', filename: 'Marked' },
+    ])
+    expect(readRegistry()).toBe('HandMade : 0\nMarked : 0\nAlreadyOff : 0\nKeybinds : 1\n')
+    expect(fs.existsSync(path.join(ue4ss, 'Marked', 'enabled.txt'))).toBe(false)
+
+    expect(restoreModsOnDisk(P(), entries)).toBe(2)
+    expect(readRegistry()).toBe('HandMade : 1\nMarked : 1\nAlreadyOff : 0\nKeybinds : 1\n')
+    expect(fs.existsSync(path.join(ue4ss, 'HandMade', 'enabled.txt'))).toBe(false)
+    expect(fs.existsSync(path.join(ue4ss, 'Marked', 'enabled.txt'))).toBe(true)
+  })
+
+  it('when the registry cannot be written on the way back, the marker brings the mod back on', () => {
+    makeUe4ssMod('HandMade', false)
+    fs.writeFileSync(path.join(ue4ss, 'mods.txt'), 'HandMade : 1\n', 'utf-8')
+    const entries = disableModsOnDisk(P(), [{ type: 'UE4SS', filename: 'HandMade', enabled: true }])
+    expect(entries).toEqual([{ type: 'UE4SS', filename: 'HandMade', marker: false }])
+
+    const rename = fs.renameSync
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (path.basename(String(to)) === 'mods.txt') throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+      return rename(from, to)
+    })
+    try {
+      expect(restoreModsOnDisk(P(), entries)).toBe(1)
+    } finally {
+      spy.mockRestore()
+    }
+    // Still "HandMade : 0" in the file, so without the marker it would have stayed off.
+    expect(readRegistry()).toBe('HandMade : 0\n')
+    expect(fs.existsSync(path.join(ue4ss, 'HandMade', 'enabled.txt'))).toBe(true)
+  })
+
+  it('a mod that cannot be switched off for a vanilla launch is not listed for the restore', () => {
+    makeUe4ssMod('HandMade', false)
+    fs.writeFileSync(path.join(ue4ss, 'mods.txt'), 'HandMade : 1\n', 'utf-8')
+    const rename = fs.renameSync
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (path.basename(String(to)) === 'mods.txt') throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+      return rename(from, to)
+    })
+    try {
+      expect(disableModsOnDisk(P(), [{ type: 'UE4SS', filename: 'HandMade', enabled: true }])).toEqual([])
+    } finally {
+      spy.mockRestore()
+    }
+    expect(readRegistry()).toBe('HandMade : 1\n')
+  })
+
+  it('reads mods.json the same way', () => {
+    makeUe4ssMod('HandMade', false)
+    const json = path.join(ue4ss, 'mods.json')
+    fs.writeFileSync(json, JSON.stringify([{ mod_name: 'HandMade', mod_enabled: true }, { mod_name: 'Keybinds', mod_enabled: true }]), 'utf-8')
+
+    const entries = disableModsOnDisk(P(), [{ type: 'UE4SS', filename: 'HandMade', enabled: true }])
+    expect(entries).toEqual([{ type: 'UE4SS', filename: 'HandMade', marker: false }])
+    expect(JSON.parse(fs.readFileSync(json, 'utf-8'))[0]).toEqual({ mod_name: 'HandMade', mod_enabled: false })
+
+    restoreModsOnDisk(P(), entries)
+    expect(JSON.parse(fs.readFileSync(json, 'utf-8'))[0]).toEqual({ mod_name: 'HandMade', mod_enabled: true })
   })
 })

@@ -206,7 +206,9 @@ function replaceAppImageFile(stagedPath: string | null | undefined, targetPath: 
     fs.renameSync(tmpPath, targetPath)
   } catch (err) {
     try { fs.unlinkSync(tmpPath) } catch { /* best-effort */ }
-    throw new Error(`Failed to replace AppImage: ${(err as Error).message}`)
+    // UPDATE_EXE_NOT_WRITABLE: the renderer words it for the player (the
+    // AppImage sits where HZMM can't write, e.g. a read-only folder).
+    throw new Error(`UPDATE_EXE_NOT_WRITABLE: Failed to replace AppImage: ${(err as Error).message}`)
   }
   try { fs.unlinkSync(stagedPath) } catch { /* best-effort */ }
 }

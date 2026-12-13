@@ -72,11 +72,19 @@ function registerAppUpdateIpc(mainWindow: BrowserWindow | null | undefined): voi
     }
   })
 
+  // The shared renderer asks once at startup why the last update didn't
+  // install (on Windows, updater.bat reports that after the app has quit). An
+  // AppImage swap that fails rejects app-update:install while the app is still
+  // open, so on Linux there is never anything to hand over.
+  ipcMain.handle('app-update:take-install-failure', (): string | null => null)
+
   // AppImage: swap the file in place and relaunch (quits on success — the
   // renderer keeps its "updating" state until the window goes away). Errors
   // reject and surface in the UI. deb / dev / nothing staged: open the
   // releases page for a manual download; opening a URL is idempotent.
-  // Double-click protection: a second invoke must not race the first swap.
+  // Double-click protection: a second invoke must not race the first swap. A
+  // second invoke turned away here is not a failure of the install in flight:
+  // not logged.
   let installInFlight = false
   ipcMain.handle('app-update:install', async () => {
     if (isAppImageInstall() && stagedUpdatePath) {
@@ -102,6 +110,8 @@ function registerAppUpdateIpc(mainWindow: BrowserWindow | null | undefined): voi
         return { manual: false }
       } catch (err) {
         installInFlight = false
+        // The renderer only shows the error; this keeps it in hzmm.log for a report.
+        logger.error(`Update install failed: ${(err as Error).message}`)
         throw err
       }
     }

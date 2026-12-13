@@ -1,10 +1,12 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { showErrorToast } from '../utils/error-toast';
 
 // Checks installed Nexus mods for newer versions via the keyless V2 API. The
 // main process throttles the actual network hit (6h cache), so the startup
 // call is cheap on a warm cache. We map the verdict list to a
 // filename -> updateInfo lookup the mod cards consume, mirroring conflictModSet.
-export function useUpdateChecker({ nexusApiKey, addToast, t, refreshMods }) {
+// guardGameRunning(run) asks first while the game runs (App owns that state).
+export function useUpdateChecker({ nexusApiKey, addToast, t, refreshMods, guardGameRunning = (run) => run() }) {
   const [results, setResults] = useState([]);
   const [checking, setChecking] = useState(false);
   const [updatingModId, setUpdatingModId] = useState(null);
@@ -84,28 +86,27 @@ export function useUpdateChecker({ nexusApiKey, addToast, t, refreshMods }) {
       return;
     }
     if (!window.api?.nexus) return;
-    setUpdatingModId(info.modId);
-    try {
-      // update-file (not install-file): the main process snapshots the mod's
-      // enabled-state + edited configs and re-applies them after the reinstall.
-      await window.api.nexus.updateFile(info.modId, info.latestFileId, info.latestVersion || undefined);
-      addToast(t.updateModSuccess || 'Mod updated', 'success');
-      await refreshMods();
-      await runCheck(true); // re-check so the badge clears
-    } catch (e) {
-      addToast(`${t.updateModFailed || 'Update failed'}: ${e?.message || ''}`, 'error');
-    } finally {
-      setUpdatingModId(null);
-    }
-  }, [nexusApiKey, updateAllBusy, addToast, t, refreshMods, runCheck]);
+    guardGameRunning(async () => {
+      setUpdatingModId(info.modId);
+      try {
+        // update-file (not install-file): the main process snapshots the mod's
+        // enabled-state + edited configs and re-applies them after the reinstall.
+        await window.api.nexus.updateFile(info.modId, info.latestFileId, info.latestVersion || undefined);
+        addToast(t.updateModSuccess || 'Mod updated', 'success');
+        await refreshMods();
+        await runCheck(true); // re-check so the badge clears
+      } catch (e) {
+        showErrorToast(addToast, t, t.updateModFailed || 'Update failed', e?.message || '');
+      } finally {
+        setUpdatingModId(null);
+      }
+    });
+  }, [nexusApiKey, updateAllBusy, addToast, t, refreshMods, runCheck, guardGameRunning]);
 
   // Serial "update all": one at a time so download progress events stay
   // readable and the Nexus API isn't hammered. Per-mod failures are counted,
   // not fatal — the summary toast reports both.
-  const handleUpdateAll = useCallback(async () => {
-    if (updateAllBusy || !nexusApiKey || !window.api?.nexus) return;
-    const targets = results.filter(r => r.outdated && r.latestFileId);
-    if (targets.length === 0) return;
+  const updateAll = useCallback(async (targets) => {
     setUpdateAllBusy(true);
     let ok = 0, failed = 0;
     try {
@@ -130,7 +131,15 @@ export function useUpdateChecker({ nexusApiKey, addToast, t, refreshMods }) {
     );
     try { await refreshMods(); } catch { /* list refresh is best-effort */ }
     await runCheck(true); // re-check so the badges clear
-  }, [updateAllBusy, nexusApiKey, results, addToast, t, refreshMods, runCheck]);
+  }, [addToast, t, refreshMods, runCheck]);
+
+  // One question for the whole batch while the game runs, not one per mod.
+  const handleUpdateAll = useCallback(async () => {
+    if (updateAllBusy || !nexusApiKey || !window.api?.nexus) return;
+    const targets = results.filter(r => r.outdated && r.latestFileId);
+    if (targets.length === 0) return;
+    guardGameRunning(() => updateAll(targets));
+  }, [updateAllBusy, nexusApiKey, results, guardGameRunning, updateAll]);
 
   return { updateMap, updateCount, checking, updatingModId, updateAllBusy, updateProgress, updateAllProgress, runCheck, handleUpdateMod, handleUpdateAll };
 }

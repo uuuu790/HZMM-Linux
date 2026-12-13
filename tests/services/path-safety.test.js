@@ -1,7 +1,10 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import {
   isPathWithin,
+  isRealPathWithin,
   resolveWithin,
   assertSafeSegment,
 } from '../../src/main/services/path-safety'
@@ -183,5 +186,49 @@ describe('assertSafeSegment — flat mod name validation', () => {
 
   it('error message includes the label', () => {
     expect(() => assertSafeSegment('modFolderName', '')).toThrow(/modFolderName/)
+  })
+})
+
+// Where a path really is, through folder junctions: what a write that must not
+// leave a mod's folder asks on top of isPathWithin.
+describe('isRealPathWithin', () => {
+  let root, parent
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'hzmm-realpath-'))
+    parent = path.join(root, 'Mods', 'Cool')
+    fs.mkdirSync(path.join(parent, 'data'), { recursive: true })
+    fs.writeFileSync(path.join(parent, 'config.ini'), 'x')
+  })
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  it('a file inside, existing or not yet, in a folder that exists or not yet', () => {
+    expect(isRealPathWithin(parent, path.join(parent, 'config.ini'))).toBe(true)
+    expect(isRealPathWithin(parent, path.join(parent, 'new.ini'))).toBe(true)
+    expect(isRealPathWithin(parent, path.join(parent, 'data', 'deep', 'er', 'new.ini'))).toBe(true)
+    expect(isRealPathWithin(parent, parent)).toBe(true)
+  })
+
+  it('outside, a sibling with the same prefix, or an unknown parent', () => {
+    fs.mkdirSync(path.join(root, 'Mods', 'CoolToo'))
+    expect(isRealPathWithin(parent, path.join(root, 'Mods', 'CoolToo', 'config.ini'))).toBe(false)
+    expect(isRealPathWithin(parent, path.join(root, 'elsewhere', 'config.ini'))).toBe(false)
+    expect(isRealPathWithin(parent, path.join(parent, '..', 'config.ini'))).toBe(false)
+    expect(isRealPathWithin(path.join(root, 'nope'), path.join(root, 'nope', 'config.ini'))).toBe(false)
+  })
+
+  it.runIf(IS_WINDOWS)('compares without regard to letter case, as Windows does', () => {
+    expect(isRealPathWithin(parent.toUpperCase(), path.join(parent.toLowerCase(), 'config.ini'))).toBe(true)
+  })
+
+  it.runIf(IS_WINDOWS)('a junction inside leads outside; one that leads back inside is fine', () => {
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(outside)
+    fs.symlinkSync(outside, path.join(parent, 'out'), 'junction')
+    fs.symlinkSync(path.join(parent, 'data'), path.join(parent, 'again'), 'junction')
+    expect(isRealPathWithin(parent, path.join(parent, 'out', 'config.ini'))).toBe(false)
+    expect(isRealPathWithin(parent, path.join(parent, 'out', 'new', 'config.ini'))).toBe(false)
+    expect(isRealPathWithin(parent, path.join(parent, 'again', 'config.ini'))).toBe(true)
   })
 })

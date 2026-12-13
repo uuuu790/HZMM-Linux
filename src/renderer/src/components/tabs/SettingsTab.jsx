@@ -1,9 +1,14 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import GlassCard from '../common/GlassCard';
 import Toggle from '../common/Toggle';
 import { THEME_PRESETS } from '../../constants/themes';
-import { Sun, Moon, Palette, ZoomIn, Minimize2, Power, EyeOff, Folder, FolderOpen, RefreshCw, KeyRound, MousePointerClick, Wrench, AlertTriangle, FileText, Info, DownloadCloud, CheckCircle, Zap, Save, RotateCcw, Trash2, Map, Terminal, ClipboardCopy } from 'lucide-react';
-import { formatBytes } from '../common/utils';
+import { Sun, Moon, Palette, ZoomIn, Minimize2, Power, EyeOff, Folder, FolderOpen, RefreshCw, KeyRound, MousePointerClick, Wrench, AlertTriangle, FileText, Info, DownloadCloud, CheckCircle, Zap, Save, RotateCcw, Trash2, Map, Terminal, ClipboardCopy, Send } from 'lucide-react';
+import { formatBytes, versionLabel } from '../common/utils';
+import { openReport } from '../../utils/report-bridge';
+import { friendlyUpdateErrorText } from '../../utils/error-toast';
+
+// Where a player gets the new version by hand when the in-app update can't install it.
+const HZMM_RELEASES_URL = 'https://github.com/uuuu790/HZMM-Linux/releases/latest';
 
 const PROTON_LAUNCH_OPTION = 'WINEDLLOVERRIDES="dwmapi=n,b" %command%';
 
@@ -51,6 +56,9 @@ const Divider = () => <div className="h-px bg-slate-200/60 dark:bg-slate-700/50"
 // Neutral pill button that picks up the theme accent on hover.
 const SECONDARY_BTN = 'flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-full border border-slate-200/80 dark:border-slate-700/70 bg-white/60 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300 hover:text-[var(--accent-600)] dark:hover:text-[var(--accent-400)] hover:border-[rgba(var(--accent-rgb),0.45)] hover:bg-[rgba(var(--accent-rgb),0.08)] transition-all duration-300 active:scale-95 shadow-sm';
 
+// Small underlined text button, for the follow-ups under an error line.
+const TEXT_LINK_BTN = 'text-[11px] font-bold text-slate-500 dark:text-slate-400 hover:text-[var(--accent-600)] dark:hover:text-[var(--accent-400)] underline underline-offset-2 transition-colors';
+
 // Show the end of the path — "C:\…\common\HumanitZ" — since the folder name is
 // the part that matters; the full path stays in the tooltip.
 function shortenPath(p) {
@@ -74,6 +82,7 @@ function SettingsTab({
   handleBrowsePath,
   handleConflictScan,
   handleOpenLogs,
+  handleReportProblem,
   appVersion,
   updateState,
   updateInfo,
@@ -90,6 +99,7 @@ function SettingsTab({
   handleDeleteBackup,
   nexusApiKey,
   handleSetNexusApiKey,
+  nexusKeyCallout = false,
   nxmEnabled,
   handleSetNxmEnabled,
   minimizeToTray,
@@ -115,6 +125,12 @@ function SettingsTab({
       setTimeout(() => setProtonCopied(false), 1500);
     }).catch(() => { /* clipboard unavailable — the string stays visible to copy by hand */ });
   };
+
+  // A toast sent the player here for the Nexus API key: make sure its card is on screen.
+  const nexusKeyCardRef = useRef(null);
+  useEffect(() => {
+    if (nexusKeyCallout) nexusKeyCardRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [nexusKeyCallout]);
 
   // One stagger for the whole page (cards cascade top to bottom).
   let cardIndex = 0;
@@ -289,8 +305,8 @@ function SettingsTab({
         </GlassCard>
       </div>
 
-      <div className="animate-slide-up" style={anim()}>
-        <GlassCard isPill={false} className={cardClass}>
+      <div ref={nexusKeyCardRef} data-nexus-key-card className="animate-slide-up" style={anim()}>
+        <GlassCard isPill={false} className={`${cardClass} ${nexusKeyCallout ? 'animate-card-callout' : ''}`}>
           <SettingRow
             icon={KeyRound}
             title={t.nexusApiKey || 'Nexus Mods API Key'}
@@ -348,6 +364,12 @@ function SettingsTab({
               <FileText className="w-3.5 h-3.5" /> {t.viewLogs}
             </button>
           </SettingRow>
+          <Divider />
+          <SettingRow icon={Send} title={t.reportProblem} desc={t.reportProblemDesc}>
+            <button onClick={handleReportProblem} className={SECONDARY_BTN}>
+              <Send className="w-3.5 h-3.5" /> {t.reportProblem}
+            </button>
+          </SettingRow>
         </GlassCard>
       </div>
 
@@ -389,6 +411,10 @@ function SettingsTab({
                         )}
                       </div>
                       <div className="flex items-center gap-2 mt-0.5">
+                        {/* Made by HZMM itself: before a profile is applied, or before a restore. */}
+                        {backup.auto && (
+                          <span className="px-1.5 text-[10px] font-bold rounded-full text-slate-500 dark:text-slate-400 bg-slate-200/70 dark:bg-slate-700/60">{t.backupAuto || 'Auto'}</span>
+                        )}
                         <span className="text-[10px] text-slate-400 dark:text-slate-500">{dateStr}</span>
                         {totalSize > 0 && (
                           <>
@@ -472,7 +498,22 @@ function SettingsTab({
                     : <><DownloadCloud className="w-3.5 h-3.5" /> {t.updateDownloadManual}</>}
                 </button>
                 {updateError && (
-                  <span className="text-[11px] font-medium text-right max-w-[220px] leading-snug text-red-500 dark:text-red-400">{updateError}</span>
+                  <>
+                    {/* The readable text; the report below keeps the raw error. */}
+                    <span className="text-[11px] font-medium text-right max-w-[220px] leading-snug text-red-500 dark:text-red-400">{friendlyUpdateErrorText(t, updateError)}</span>
+                    <button
+                      onClick={() => window.api?.system?.openExternal?.(HZMM_RELEASES_URL)}
+                      className={TEXT_LINK_BTN}
+                    >
+                      {t.updateDownloadManual}
+                    </button>
+                    <button
+                      onClick={() => openReport('error-toast', updateError)}
+                      className={TEXT_LINK_BTN}
+                    >
+                      {t.reportThisProblem}
+                    </button>
+                  </>
                 )}
               </div>
             )}
@@ -480,7 +521,7 @@ function SettingsTab({
           {updateState === 'available' && updateInfo?.changelog && (
             <div className="bg-slate-50 dark:bg-slate-900/50 rounded-xl border border-slate-200/60 dark:border-slate-700/50 overflow-hidden">
               <div className="px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed max-h-28 overflow-y-auto [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:bg-slate-300/50 dark:[&::-webkit-scrollbar-thumb]:bg-slate-700/50 [&::-webkit-scrollbar-thumb]:rounded-full hover:[&::-webkit-scrollbar-thumb]:bg-slate-400/80 dark:hover:[&::-webkit-scrollbar-thumb]:bg-slate-600/80">
-                <p className="font-bold text-slate-600 dark:text-slate-300 mb-1.5">{t.newVersion}: {updateInfo.latestVersion.startsWith('v') ? updateInfo.latestVersion : `v${updateInfo.latestVersion}`}</p>
+                <p className="font-bold text-slate-600 dark:text-slate-300 mb-1.5">{t.newVersion}: {versionLabel(updateInfo.latestVersion)}</p>
                 {updateInfo.changelog.split('\n').map((line, i) => {
                   const trimmed = line.trim();
                   if (!trimmed) return null;

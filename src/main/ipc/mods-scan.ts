@@ -3,6 +3,7 @@ import path from 'path'
 import configStore from '../services/config-store'
 import { getAllPaksPaths, getUe4ssModsPath } from '../services/steam-detector'
 import logger from '../services/logger'
+import { assertSafeSegment } from '../services/path-safety'
 import { BUILTIN_MODS } from './constants'
 import { stripOrderPrefix } from './mods-order'
 import { readUe4ssEnabledNames } from './mods-registry'
@@ -67,6 +68,44 @@ export function classifyUe4ssMod(modDir: string): 'lua' | 'cpp' {
     if (fs.readdirSync(modDir).some(f => f.endsWith('.dll'))) return 'cpp'
   } catch { /* unreadable dir — fall through to default */ }
   return 'lua' // callers should pre-gate with isUe4ssMod; default to lua otherwise
+}
+
+// The game's own paks sit in the Paks root beside the mods players put there
+// (pakchunk0-WindowsNoEditor.pak, global.utoc). Never a mod: not listed, and
+// never switched or deleted through a hybrid link that names one.
+export function isGamePak(filename: string): boolean {
+  const lower = filename.toLowerCase()
+  return lower.startsWith('pakchunk') || lower.startsWith('global')
+}
+
+// The paks a UE4SS mod's _hzmm_link.json pairs it with, as checked file names
+// in enabled form. The link file is written by HZMM for a hybrid install, but
+// it sits in the mod's folder, where an archive can ship one of its own: only
+// flat names of pak-family files that are not the game's count, so a link can
+// never point switching or removal at the game's paks or at another file type.
+export function readLinkedPaks(modDir: string): string[] {
+  return readLinkedPaksOrNull(modDir) || []
+}
+
+// The same, telling "no link file" ([]) from "a link file that can't be read
+// or isn't JSON" (null): where a pak is about to be deleted, a link that can't
+// be read may be another mod's claim on it.
+export function readLinkedPaksOrNull(modDir: string): string[] | null {
+  let listed: unknown
+  try {
+    listed = (JSON.parse(fs.readFileSync(path.join(modDir, '_hzmm_link.json'), 'utf-8')) as { pakFiles?: unknown }).pakFiles
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' || (err as NodeJS.ErrnoException).code === 'ENOTDIR' ? [] : null
+  }
+  const names: string[] = []
+  for (const entry of Array.isArray(listed) ? listed : []) {
+    if (typeof entry !== 'string') continue
+    const name = entry.replace(/\.disabled$/i, '')
+    if (!/\.(pak|ucas|utoc)$/i.test(name) || isGamePak(name)) continue
+    try { assertSafeSegment('linkedPak', name) } catch { continue }
+    names.push(name)
+  }
+  return names
 }
 
 function isCacheValid(): boolean {
@@ -139,6 +178,9 @@ function scanMods(): ScannedMod[] {
 
   // --- 先掃描 UE4SS Lua mods（收集 hybrid 連結）---
   const hybridPakMap = new Map<string, string>() // pakBaseName → ue4ss mod folder name
+  // Paks more than one UE4SS mod is linked to (a pack of several mods): such a
+  // pak's row names no single linked mod, and removing it removes none.
+  const sharedPaks = new Set<string>()
   const ue4ssModsPath = getUe4ssModsPath(gamePath)
   if (ue4ssModsPath && fs.existsSync(ue4ssModsPath)) {
     // readdir can throw (EACCES, or the dir removed between existsSync and here).
@@ -180,7 +222,11 @@ function scanMods(): ScannedMod[] {
       if (fs.existsSync(linkFile)) {
         try {
           linkedPaks = (JSON.parse(fs.readFileSync(linkFile, 'utf-8')).pakFiles || []) as string[]
-          linkedPaks.forEach(p => hybridPakMap.set(p.replace('.disabled', ''), dir))
+          linkedPaks.forEach((p) => {
+            const pak = p.replace('.disabled', '')
+            if (hybridPakMap.has(pak) && hybridPakMap.get(pak) !== dir) sharedPaks.add(pak)
+            hybridPakMap.set(pak, dir)
+          })
         } catch { linkedPaks = null }
       }
 
@@ -220,13 +266,14 @@ function scanMods(): ScannedMod[] {
         const baseLower = file.toLowerCase()
         const isDisabled = baseLower.endsWith('.pak.disabled')
         const isPak = baseLower.endsWith('.pak')
-        if (baseLower.startsWith('pakchunk') || baseLower.startsWith('global')) continue
+        if (isGamePak(file)) continue
 
         if (isPak || isDisabled) {
           const baseName = file.replace('.disabled', '')
           if (seenPakIds.has(baseName)) continue
           seenPakIds.add(baseName)
           const linkedUe4ss = hybridPakMap.get(baseName) || null
+          const soleLinkedUe4ss = sharedPaks.has(baseName) ? null : linkedUe4ss
 
           mods.push({
             id: baseName,
@@ -239,7 +286,7 @@ function scanMods(): ScannedMod[] {
             modified: stat.mtime.toISOString(),
             type: 'PAK',
             hybrid: !!linkedUe4ss,
-            linkedUe4ss: linkedUe4ss || undefined,
+            linkedUe4ss: soleLinkedUe4ss || undefined,
             path: filePath
           })
         }

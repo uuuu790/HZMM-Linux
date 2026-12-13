@@ -5,6 +5,8 @@ declare module 'node-7z' {
   export interface SevenOptions {
     /** Path to the 7za binary. */
     $bin?: string
+    /** -scc: the charset 7za writes its console text in (node-7z reads it as UTF-8). */
+    charset?: string
     [option: string]: unknown
   }
 

@@ -54,6 +54,20 @@ function paintSplash(): void {
 }
 paintSplash()
 
+// Which splash this launch plays: the full one the first time each version
+// starts, then the short one (the logo formed from the first frame; only the
+// wave and its flight onto the sidebar play). App.jsx stores the version
+// once a full one has played to the end on screen; the version comes from
+// the main process (--hzmm-version), so an update plays the full one again.
+function splashLaunch(): { mode: 'full' | 'short'; version: string } {
+  const arg = process.argv.find(a => a.startsWith('--hzmm-version='))
+  const version = arg ? arg.slice('--hzmm-version='.length) : ''
+  let played: string | null = null
+  try { played = localStorage.getItem('hzmm.splashFull') } catch { /* storage unavailable: the full one */ }
+  return { mode: version && played === version ? 'short' : 'full', version }
+}
+contextBridge.exposeInMainWorld('hzmmSplashLaunch', splashLaunch())
+
 // ipcRenderer.invoke with the channel's argument / result types from the
 // window.api contract (api.d.ts).
 function invoke<C extends keyof IpcInvokeMap>(
@@ -103,6 +117,7 @@ contextBridge.exposeInMainWorld('api', {
   // --- UE4SS 引擎 ---
   ue4ss: {
     getStatus: () => invoke('ue4ss:status'),
+    getLocalStatus: () => invoke('ue4ss:local-status'),
     install: () => invoke('ue4ss:install'),
     update: () => invoke('ue4ss:update'),
     installFromFile: () => invoke('ue4ss:install-from-file'),
@@ -110,6 +125,11 @@ contextBridge.exposeInMainWorld('api', {
       const handler = (_: IpcRendererEvent, progress: IpcEventMap['ue4ss:progress']) => cb(progress)
       ipcRenderer.on('ue4ss:progress', handler)
       return () => ipcRenderer.removeListener('ue4ss:progress', handler)
+    },
+    onNeedsRepair: (cb) => {
+      const handler = (_: IpcRendererEvent, p: IpcEventMap['ue4ss:needs-repair']) => cb(p)
+      ipcRenderer.on('ue4ss:needs-repair', handler)
+      return () => ipcRenderer.removeListener('ue4ss:needs-repair', handler)
     }
   },
 
@@ -173,20 +193,25 @@ contextBridge.exposeInMainWorld('api', {
   nxm: {
     getStatus: () => invoke('nxm:get-status'),
     setEnabled: (enabled) => invoke('nxm:set-enabled', enabled),
+    answerGameRunning: (requestId, proceed) => invoke('nxm:answer-game-running', requestId, proceed),
+    pendingGameRunning: () => invoke('nxm:pending-game-running'),
     onEvent: (cb) => {
       const started = (_: IpcRendererEvent, p: IpcEventMap['nxm:install-started']) => cb({ type: 'started', ...p })
       const done = (_: IpcRendererEvent, p: IpcEventMap['nxm:install-done']) => cb({ type: 'done', ...p })
       const failed = (_: IpcRendererEvent, p: IpcEventMap['nxm:install-failed']) => cb({ type: 'failed', ...p })
       const wrongGame = (_: IpcRendererEvent, p: IpcEventMap['nxm:wrong-game']) => cb({ type: 'wrong-game', ...p })
+      const confirmGameRunning = (_: IpcRendererEvent, p: IpcEventMap['nxm:confirm-game-running']) => cb({ type: 'confirm-game-running', ...p })
       ipcRenderer.on('nxm:install-started', started)
       ipcRenderer.on('nxm:install-done', done)
       ipcRenderer.on('nxm:install-failed', failed)
       ipcRenderer.on('nxm:wrong-game', wrongGame)
+      ipcRenderer.on('nxm:confirm-game-running', confirmGameRunning)
       return () => {
         ipcRenderer.removeListener('nxm:install-started', started)
         ipcRenderer.removeListener('nxm:install-done', done)
         ipcRenderer.removeListener('nxm:install-failed', failed)
         ipcRenderer.removeListener('nxm:wrong-game', wrongGame)
+        ipcRenderer.removeListener('nxm:confirm-game-running', confirmGameRunning)
       }
     },
   },
@@ -202,6 +227,7 @@ contextBridge.exposeInMainWorld('api', {
     getVersion: () => invoke('app-update:get-version'),
     download: (url, expectedHash) => invoke('app-update:download', url, expectedHash),
     install: () => invoke('app-update:install'),
+    takeInstallFailure: () => invoke('app-update:take-install-failure'),
     onProgress: (cb) => {
       const handler = (_: IpcRendererEvent, progress: IpcEventMap['app-update:progress']) => cb(progress)
       ipcRenderer.on('app-update:progress', handler)
@@ -223,6 +249,13 @@ contextBridge.exposeInMainWorld('api', {
   logger: {
     getPath: () => invoke('logger:get-path'),
     readRecent: () => invoke('logger:read-recent')
+  },
+
+  // --- 問題回報 ---
+  report: {
+    collect: (source, context) => invoke('report:collect', source, context),
+    send: (token, include, note, nexusName) => invoke('report:send', token, include, note, nexusName),
+    save: (token, include, note, nexusName) => invoke('report:save', token, include, note, nexusName)
   },
 
   // --- 語言 ---

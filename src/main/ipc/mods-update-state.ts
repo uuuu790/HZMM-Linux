@@ -2,8 +2,9 @@
 // otherwise wipe: enabled/disabled (a PAK's `.disabled` rename form, a UE4SS
 // mod's enabled.txt) and user-edited UE4SS config files. The update flow
 // snapshots BEFORE the old files are rotated away and re-applies AFTER the new
-// version lands; entries whose on-disk names changed in the new version simply
-// find nothing to match and are skipped.
+// version lands. A PAK the new version ships under a new filename is re-pointed
+// first by the update flow (mods-renamed-update.ts); any other entry whose
+// on-disk name changed simply finds nothing to match and is skipped.
 //
 // Pure fs + injected paths ({ paksPaths, ue4ssModsPath }) — no configStore /
 // Electron — so unit tests can drive both functions against temp dirs.
@@ -11,7 +12,7 @@
 import fs from 'fs'
 import path from 'path'
 import { assertSafeSegment } from '../services/path-safety'
-import { syncUe4ssModRegistry } from './mods-registry'
+import { isUe4ssModEnabled, setUe4ssModEnabled } from './mods-registry'
 import { scanConfigDir, resolveModConfigPath } from './mods-config'
 import { CONFIG_EXTENSIONS } from './constants'
 import { stripOrderPrefix, type PakLocations } from './mods-order'
@@ -80,7 +81,8 @@ export function captureModState({ paksPaths, ue4ssModsPath }: PakLocations, loca
       state.push({
         modType: 'UE4SS',
         name: lm.name,
-        enabled: fs.existsSync(path.join(modDir, 'enabled.txt')),
+        // As UE4SS sees it: by the marker, or by the registry alone.
+        enabled: isUe4ssModEnabled(ue4ssModsPath, lm.name),
         configs,
       })
     }
@@ -159,16 +161,12 @@ export function restoreModState(
         }
       }
 
-      const enabledFile = path.join(modDir, 'enabled.txt')
-      const isEnabled = fs.existsSync(enabledFile)
       try {
-        if (entry.enabled && !isEnabled) {
-          fs.writeFileSync(enabledFile, '', 'utf-8')
-          syncUe4ssModRegistry(ue4ssModsPath, entry.name, true)
-          summary.enabledRestored++
-        } else if (!entry.enabled && isEnabled) {
-          fs.unlinkSync(enabledFile)
-          syncUe4ssModRegistry(ue4ssModsPath, entry.name, false)
+        // Compared as UE4SS sees it (marker or registry): a mod that was on
+        // through mods.txt alone is still on after the update, and is not
+        // "restored" to off because it never had a marker.
+        if (isUe4ssModEnabled(ue4ssModsPath, entry.name) !== !!entry.enabled) {
+          setUe4ssModEnabled(ue4ssModsPath, entry.name, !!entry.enabled)
           summary.enabledRestored++
         }
       } catch (err) {

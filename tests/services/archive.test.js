@@ -148,6 +148,156 @@ describe('archive.analyzeArchiveStructure — mod type detection', () => {
   })
 })
 
+// Some mod archives ship a whole UE4SS beside the mod. Report 7TF7-7TAT
+// (2026-11-29): HZMM read the bundled UE4SS as mods named after its folders
+// (Win64 for dwmapi.dll, ue4ss for UE4SS.dll, UE4SS_v3.0.1-... in Bailing's
+// pack) and its default mods (BPModLoaderMod ...) as the archive's own — which
+// then rotated the player's copies out and deleted them. Entry lists below are
+// the real files of Nexus mods 182 and 126.
+describe('archive.analyzeArchiveStructure — a UE4SS bundled beside the mod', () => {
+  const THINGS_ARE_LOOKING_UP = [
+    'HumanitZ/Binaries/Win64/dwmapi.dll',
+    'HumanitZ/Binaries/Win64/ue4ss/LICENSE',
+    'HumanitZ/Binaries/Win64/ue4ss/Mods/HZ_Camera/README.txt',
+    'HumanitZ/Binaries/Win64/ue4ss/Mods/HZ_Camera/Scripts/main.lua',
+    'HumanitZ/Binaries/Win64/ue4ss/Mods/HZ_Camera/data/hz_guns.txt',
+    'HumanitZ/Binaries/Win64/ue4ss/Mods/HZ_Camera/enabled.txt',
+    'HumanitZ/Binaries/Win64/ue4ss/UE4SS-settings.ini',
+    'HumanitZ/Binaries/Win64/ue4ss/UE4SS.dll',
+    'HumanitZ/Binaries/Win64/ue4ss/UE4SS_SDK_Backends/UE4SS.json',
+  ]
+  const BAILING_LUT = [
+    'Bailing_LUT Color Enhancement Mod/Bailing_LutVisual_Client/Scripts/main.lua',
+    'Bailing_LUT Color Enhancement Mod/Bailing_LutVisual_Client/dlls/main.dll',
+    'Bailing_LUT Color Enhancement Mod/Bailing_LutVisual_Client/enabled.txt',
+    'Bailing_LUT Color Enhancement Mod/Bailing_LutVisual_Client_p.pak',
+    'Bailing_LUT Color Enhancement Mod/LUT_MOD Preview.pdf',
+    'Bailing_LUT Color Enhancement Mod/UE4SS_v3.0.1-1028-gd7e7826d/dwmapi.dll',
+    'Bailing_LUT Color Enhancement Mod/UE4SS_v3.0.1-1028-gd7e7826d/ue4ss/LICENSE',
+    'Bailing_LUT Color Enhancement Mod/UE4SS_v3.0.1-1028-gd7e7826d/ue4ss/Mods/BPML_GenericFunctions/Scripts/main.lua',
+    'Bailing_LUT Color Enhancement Mod/UE4SS_v3.0.1-1028-gd7e7826d/ue4ss/Mods/BPModLoaderMod/Scripts/main.lua',
+    'Bailing_LUT Color Enhancement Mod/UE4SS_v3.0.1-1028-gd7e7826d/ue4ss/Mods/Keybinds/Scripts/main.lua',
+    'Bailing_LUT Color Enhancement Mod/UE4SS_v3.0.1-1028-gd7e7826d/ue4ss/Mods/mods.txt',
+    'Bailing_LUT Color Enhancement Mod/UE4SS_v3.0.1-1028-gd7e7826d/ue4ss/Mods/shared/UEHelpers/UEHelpers.lua',
+    'Bailing_LUT Color Enhancement Mod/UE4SS_v3.0.1-1028-gd7e7826d/ue4ss/UE4SS-settings.ini',
+    'Bailing_LUT Color Enhancement Mod/UE4SS_v3.0.1-1028-gd7e7826d/ue4ss/UE4SS.dll',
+  ]
+  const names = (r) => r.mods.map(m => `${m.modType}:${m.name}`)
+
+  it('a game-layout pack: only the mod folder is a mod, the rest is the bundled UE4SS', () => {
+    const r = analyzeArchiveStructure(THINGS_ARE_LOOKING_UP)
+    expect(r.type).toBe('ue4ss-mod')
+    expect(r.hasGameStructure).toBe(true)
+    expect(names(r)).toEqual(['UE4SS:HZ_Camera'])
+    expect(r.bundledUe4ssEntries.sort()).toEqual([
+      'HumanitZ/Binaries/Win64/dwmapi.dll',
+      'HumanitZ/Binaries/Win64/ue4ss/LICENSE',
+      'HumanitZ/Binaries/Win64/ue4ss/UE4SS-settings.ini',
+      'HumanitZ/Binaries/Win64/ue4ss/UE4SS.dll',
+      'HumanitZ/Binaries/Win64/ue4ss/UE4SS_SDK_Backends/UE4SS.json',
+    ])
+    expect(r.readmeFiles).toEqual(['HumanitZ/Binaries/Win64/ue4ss/Mods/HZ_Camera/README.txt'])
+  })
+
+  it('a wrapped pack: UE4SS\'s default mods are bundled, not the archive\'s mods', () => {
+    const r = analyzeArchiveStructure(BAILING_LUT)
+    expect(r.type).toBe('hybrid')
+    expect(r.hasGameStructure).toBe(false)
+    expect(names(r)).toEqual(['PAK:Bailing_LutVisual_Client_p', 'UE4SS:Bailing_LutVisual_Client'])
+    const bundled = new Set(r.bundledUe4ssEntries)
+    for (const e of BAILING_LUT.filter(n => n.includes('/UE4SS_v3.0.1-1028-gd7e7826d/'))) expect(bundled.has(e)).toBe(true)
+    expect([...bundled].some(e => e.includes('Bailing_LutVisual_Client'))).toBe(false)
+  })
+
+  it('the flat layout (UE4SS.dll and Mods directly in Win64)', () => {
+    const r = analyzeArchiveStructure([
+      'HumanitZ/Binaries/Win64/UE4SS.dll',
+      'HumanitZ/Binaries/Win64/xinput1_3.dll',
+      'HumanitZ/Binaries/Win64/UE4SS-settings.ini',
+      'HumanitZ/Binaries/Win64/Mods/Keybinds/Scripts/main.lua',
+      'HumanitZ/Binaries/Win64/Mods/mods.txt',
+      'HumanitZ/Binaries/Win64/Mods/MyMod/Scripts/main.lua',
+    ])
+    expect(names(r)).toEqual(['UE4SS:MyMod'])
+    expect(r.bundledUe4ssEntries).toHaveLength(5)
+    expect(r.bundledUe4ssEntries).not.toContain('HumanitZ/Binaries/Win64/Mods/MyMod/Scripts/main.lua')
+  })
+
+  it('a stray loader dll is not a mod; a shipped BPModLoaderMod without a bundled UE4SS still is', () => {
+    expect(names(analyzeArchiveStructure(['Pack/dwmapi.dll', 'Pack/MyMod/Scripts/main.lua']))).toEqual(['UE4SS:MyMod'])
+    const patched = analyzeArchiveStructure(['BPModLoaderMod/Scripts/main.lua'])
+    expect(names(patched)).toEqual(['UE4SS:BPModLoaderMod'])
+    expect(patched.bundledUe4ssEntries).toEqual([])
+  })
+
+  it('a plain mod has nothing bundled', () => {
+    const r = analyzeArchiveStructure(['MyMod/enabled.txt', 'MyMod/Scripts/main.lua', 'MyMod/README.txt'])
+    expect(r.bundledUe4ssEntries).toEqual([])
+    expect(names(r)).toEqual(['UE4SS:MyMod'])
+    expect(r.readmeFiles).toEqual(['MyMod/README.txt'])
+  })
+
+  // Review 2026-11-29 (Codex), findings 2, 4 and 5.
+  it('entries stored with a leading "./": the flat UE4SS at the root is still bundled, Keybinds included', () => {
+    const r = analyzeArchiveStructure([
+      './UE4SS.dll',
+      './UE4SS-settings.ini',
+      './xinput1_3.dll',
+      './Mods/Keybinds/Scripts/main.lua',
+      './Mods/mods.txt',
+      './Mods/MyMod/Scripts/main.lua',
+    ])
+    expect(names(r)).toEqual(['UE4SS:MyMod'])
+    expect(r.bundledUe4ssEntries).toContain('./Mods/Keybinds/Scripts/main.lua')
+    expect(r.bundledUe4ssEntries).not.toContain('./Mods/MyMod/Scripts/main.lua')
+  })
+
+  it('a C++ mod shipped with its pak and a bundled UE4SS is a hybrid, not "complex"', () => {
+    const r = analyzeArchiveStructure([
+      'Pack/MyCpp/dlls/main.dll',
+      'Pack/MyCpp_P.pak',
+      'Pack/UE4SS_v3/dwmapi.dll',
+      'Pack/UE4SS_v3/ue4ss/UE4SS.dll',
+      'Pack/UE4SS_v3/ue4ss/Mods/BPModLoaderMod/Scripts/main.lua',
+    ])
+    expect(r.type).toBe('hybrid')
+    expect(names(r)).toEqual(['PAK:MyCpp', 'UE4SS:MyCpp'])
+  })
+
+  it('a loose pak beside a game-layout UE4SS is pak-only: the layout is judged by the mod\'s own files', () => {
+    const entries = [
+      'Cool_P.pak',
+      'HumanitZ/', 'HumanitZ/Binaries/', 'HumanitZ/Binaries/Win64/',
+      'HumanitZ/Binaries/Win64/dwmapi.dll',
+      'HumanitZ/Binaries/Win64/ue4ss/UE4SS.dll',
+      'HumanitZ/Binaries/Win64/ue4ss/Mods/BPModLoaderMod/Scripts/main.lua',
+    ]
+    expect(analyzeArchiveStructure(entries).type).toBe('pak-only')
+    // rar lists folders without the trailing slash
+    expect(analyzeArchiveStructure(entries.map(e => e.replace(/\/$/, ''))).type).toBe('pak-only')
+  })
+
+  it('a helper dll beside the game exe is no mod (no "Win64" mod)', () => {
+    const r = analyzeArchiveStructure([...THINGS_ARE_LOOKING_UP, 'HumanitZ/Binaries/Win64/dxgi.dll'])
+    expect(names(r)).toEqual(['UE4SS:HZ_Camera'])
+    const helperOnly = analyzeArchiveStructure(['HumanitZ/Binaries/Win64/dxgi.dll'])
+    expect(helperOnly.type).toBe('game-structure')
+    expect(helperOnly.mods).toEqual([])
+  })
+
+  it('UE4SS alone: nothing of the archive\'s own, its layout read from the whole archive', () => {
+    const r = analyzeArchiveStructure([
+      'HumanitZ/Binaries/Win64/dwmapi.dll',
+      'HumanitZ/Binaries/Win64/ue4ss/UE4SS.dll',
+      'HumanitZ/Binaries/Win64/ue4ss/Mods/BPModLoaderMod/Scripts/main.lua',
+      'README.txt',
+    ])
+    expect(r.mods).toEqual([])
+    expect(r.type).toBe('game-structure')
+    expect(r.bundledUe4ssEntries).toHaveLength(3)
+  })
+})
+
 // Regression guard for zip-slip: validateEntries is the ONLY zip-slip defense
 // (every StreamZip uses skipEntryNameValidation). A future refactor that drops
 // the guard, or feeds it an unsafe entry, must fail here.
@@ -480,5 +630,55 @@ describe.runIf(IS_LINUX)('archive.extract7z — links in a .7z never reach the d
 
   it('a link that stays inside the mod (a Windows symbolic link)', async () => {
     await expectRejectedUntouched('symlink-inside-windows.7z', 'ue4ss-mod')
+  })
+})
+
+// The bundled 7zzs is a Linux binary: these run on Linux only.
+describe.runIf(IS_LINUX)('archive.extract7z — names and errors that are not plain English', () => {
+  // archive.ts asks 7-Zip for UTF-8 console text (-sccUTF-8) whatever the
+  // system locale, and node-7z reads it as UTF-8: names in Chinese, and the
+  // reason an extraction failed, must come back as they are, not as U+FFFD
+  // or "?" (the Windows build hit both before it asked).
+  let dir, cjk7z, clash7z
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hzmm-7z-names-'))
+    const src = path.join(dir, 'src')
+    fs.mkdirSync(path.join(src, '中文模組', 'Scripts'), { recursive: true })
+    fs.writeFileSync(path.join(src, '中文模組', 'Scripts', 'main.lua'), 'print("hi")')
+    fs.writeFileSync(path.join(src, '中文模組', '說明.txt'), 'read me')
+    cjk7z = path.join(dir, 'cjk.7z')
+    execFileSync(sevenZipPath(), ['a', cjk7z, '.'], { cwd: src })
+
+    // A file and a folder of the same name: extracting it ends in an error
+    // from the system itself.
+    const src2 = path.join(dir, 'src2')
+    fs.mkdirSync(path.join(src2, 'ClashMod', 'Scripts'), { recursive: true })
+    fs.writeFileSync(path.join(src2, 'ClashMod', 'Scripts', 'main.lua'), 'print("hi")')
+    fs.writeFileSync(path.join(src2, 'ClashMod', 'Other'), 'x')
+    clash7z = path.join(dir, 'clash.7z')
+    execFileSync(sevenZipPath(), ['a', clash7z, '.'], { cwd: src2 })
+    execFileSync(sevenZipPath(), ['rn', clash7z, 'ClashMod/Other', 'ClashMod/Scripts'])
+  })
+  afterAll(() => { fs.rmSync(dir, { recursive: true, force: true }) })
+
+  it('reads entries named in Chinese as they are', async () => {
+    const analysis = await extract7z(cjk7z, null, true)
+    expect(analysis.entryNames).toEqual(expect.arrayContaining(['中文模組/', '中文模組/Scripts/main.lua', '中文模組/說明.txt']))
+    expect(analysis.type).toBe('ue4ss-mod')
+    expect(analysis.mods).toEqual([{ name: '中文模組', modType: 'UE4SS' }])
+  })
+
+  it('extracts them under the same names', async () => {
+    const dest = path.join(dir, 'out')
+    await extract7z(cjk7z, dest)
+    expect(fs.readFileSync(path.join(dest, '中文模組', 'Scripts', 'main.lua'), 'utf8')).toBe('print("hi")')
+    expect(fs.readFileSync(path.join(dest, '中文模組', '說明.txt'), 'utf8')).toBe('read me')
+  })
+
+  it('a failed extraction says why in readable text', async () => {
+    const err = await extract7z(clash7z, path.join(dir, 'out-clash')).then(() => null, (e) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect(err.message).toMatch(/\S/)
+    expect(err.message).not.toContain('�')
   })
 })

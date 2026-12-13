@@ -11,6 +11,7 @@ import configStore from '../services/config-store'
 import logger from '../services/logger'
 import { scanMods, wasLastScanPartial } from './mods-scan'
 import { stripOrderPrefix } from './mods-order'
+import { isSameFileFamily } from './nexus-file-family'
 import type { InstalledArchive, LocalModRef, ModSource, NexusInstallReceipt, NexusModFile, ScannedMod } from './types'
 
 type Receipts = NexusInstallReceipt[] | null | undefined
@@ -131,10 +132,11 @@ export function supersedeReceipt(modId: number, oldFileId: number | null | undef
 // each, so "first receipt with this modId" is wrong — it would snapshot,
 // archive and state-restore a SIBLING variant. Selection order:
 //   1. exact (modId, fileId) receipt — a reinstall of the same file;
-//   2. with the mod's file list: the receipt whose installed file shares the
-//      new file's `name` (the same-name family rule evaluateOutdated uses) —
-//      and when the new file is a different variant than anything installed,
-//      NULL (it's a fresh variant install, not an update);
+//   2. with the mod's file list: the receipt whose installed file is in the
+//      new file's family (same Nexus file group or same name — the rule
+//      evaluateOutdated uses, see nexus-file-family.ts) — and when the new
+//      file is a different variant than anything installed, NULL (it's a
+//      fresh variant install, not an update);
 //   3. no metadata: a lone receipt is the only sensible target; several are
 //      ambiguous — null.
 // A lone legacy/link receipt without fileId is accepted as the target: it
@@ -143,7 +145,7 @@ export function selectReceiptForUpdate(
   receipts: Receipts,
   modId: number,
   newFileId: number | null,
-  modFiles: Array<Pick<NexusModFile, 'file_id' | 'name'> | null> | null = null,
+  modFiles: Array<Pick<NexusModFile, 'file_id' | 'name' | 'group_id'> | null> | null = null,
 ): NexusInstallReceipt | null {
   const list = (Array.isArray(receipts) ? receipts : []).filter(r => r && r.modId === modId)
   if (list.length === 0) return null
@@ -155,7 +157,7 @@ export function selectReceiptForUpdate(
       const match = list.find(r => {
         if (r.fileId == null) return false
         const cur = modFiles.find(f => f && f.file_id === r.fileId)
-        return !!cur && cur.name === newFile.name
+        return isSameFileFamily(cur, newFile)
       })
       if (match) return match
       if (list.length === 1 && list[0].fileId == null) return list[0]
@@ -163,6 +165,41 @@ export function selectReceiptForUpdate(
     }
   }
   return list.length === 1 ? list[0] : null
+}
+
+// PURE: the receipt of what is installed NOW in place of a saved version — the
+// one a rollback takes out. A mod page can host several independent files with
+// a receipt each, so "the first receipt of this page" would take a sibling
+// file's paks out instead (and nothing holds a copy of those). In order:
+//   1. the receipt of the Nexus file the snapshot was replaced by, when the
+//      snapshot says which (written since 1.7.6);
+//   2. the receipt that tracks any of the snapshot's own files;
+//   3. for a snapshot that does not say what replaced it (made before 1.7.6):
+//      a lone receipt of the page (the new version renamed its files).
+// null when nothing installed is known to be its successor — the page has no
+// receipt, or the snapshot names a successor that is not installed any more
+// (whatever else of the page is installed is a sibling file, and stays): the
+// rollback then only puts the saved files back. Throws when several receipts
+// could be meant — before anything on disk is touched.
+export function selectReceiptForRollback(
+  receipts: Receipts,
+  modId: number,
+  snapshot: { supersededBy?: number | null; localMods: ReadonlyArray<Partial<LocalModRef>> },
+): NexusInstallReceipt | null {
+  const list = (Array.isArray(receipts) ? receipts : []).filter(r => r && r.modId === modId)
+  if (list.length === 0) return null
+  if (snapshot.supersededBy != null) {
+    const successor = list.find(r => (r.fileId ?? null) === snapshot.supersededBy)
+    if (successor) return successor
+  }
+  const sameFiles = list.filter(r => Array.isArray(r.localMods)
+    && r.localMods.some(lm => lm && snapshot.localMods.some(mine => sameLocalMod(mine, lm))))
+  if (sameFiles.length === 1) return sameFiles[0]
+  if (sameFiles.length === 0) {
+    if (snapshot.supersededBy != null) return null
+    if (list.length === 1) return list[0]
+  }
+  throw new Error('Several files of this mod page are installed and it cannot be told which one this saved version belongs to — nothing was changed')
 }
 
 // Manually associate a local mod with a Nexus mod page ("claim" a hand-

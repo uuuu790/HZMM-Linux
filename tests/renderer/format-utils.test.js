@@ -1,5 +1,22 @@
 import { describe, it, expect } from 'vitest'
-import { formatCount, formatDate } from '../../src/renderer/src/components/common/utils.js'
+import { formatCount, formatDate, versionLabel } from '../../src/renderer/src/components/common/utils.js'
+
+describe('versionLabel', () => {
+  it('shows one leading v for a release tag that already has it', () => {
+    // GitHub's tag_name is "v1.7.4": the sidebar pill used to read "vv1.7.4"
+    expect(versionLabel('v1.7.4')).toBe('v1.7.4')
+    expect(versionLabel('V2.0.0')).toBe('V2.0.0')
+  })
+  it('adds the v to a bare version', () => {
+    expect(versionLabel('1.7.4')).toBe('v1.7.4')
+    expect(versionLabel(' 1.7.4 ')).toBe('v1.7.4')
+  })
+  it('is empty for nothing', () => {
+    expect(versionLabel('')).toBe('')
+    expect(versionLabel(null)).toBe('')
+    expect(versionLabel(undefined)).toBe('')
+  })
+})
 
 describe('formatCount', () => {
   it('formats millions and thousands with one decimal', () => {

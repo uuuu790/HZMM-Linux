@@ -88,6 +88,20 @@ export const APP_STYLES = `
     70% { box-shadow: 0 0 0 12px rgba(var(--accent-rgb), 0); }
     100% { box-shadow: 0 0 0 0 rgba(var(--accent-rgb), 0); }
   }
+  /* Points out a card the player was just sent to (the "Install UE4SS" toast
+     button). The ring stays under 6px: the scroller clips anything wider
+     above the Home page's first card. */
+  @keyframes cardCallout {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(var(--accent-rgb), 0); }
+    50% { box-shadow: 0 0 0 4px rgba(var(--accent-rgb), 0.55), 0 8px 26px rgba(var(--accent-rgb), 0.3); }
+  }
+  .animate-card-callout {
+    border-color: var(--accent-400) !important;
+    animation: cardCallout 0.9s ease-in-out 3;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .animate-card-callout { animation: none; box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.5); }
+  }
   @keyframes slideFromBottom {
     from { opacity: 0; transform: translateY(20px); }
     to { opacity: 1; transform: translateY(0); }

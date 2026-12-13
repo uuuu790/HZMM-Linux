@@ -48,7 +48,42 @@ async function githubGet<T>(endpoint: string): Promise<T> {
   }
 }
 
-async function getLatestRelease(): Promise<Ue4ssRelease> {
+// The home screen's UE4SS card compares with this answer (ue4ss:status). So
+// it starts as soon as the app is ready (prefetchLatestRelease), while the
+// window is still loading, and is usually in before the card is shown;
+// callers share one request while it runs, and its answer is kept a few
+// minutes for the status re-checks after a failed install.
+// That also spares GitHub's limit of 60 calls an hour without a token, which
+// every program on the player's network shares. An install asks for a fresh
+// one: it downloads what the answer points at.
+const LATEST_TTL_MS = 10 * 60 * 1000
+let latest: { at: number; release: Ue4ssRelease } | null = null
+let latestInFlight: Promise<Ue4ssRelease> | null = null
+
+function getLatestRelease({ fresh = false }: { fresh?: boolean } = {}): Promise<Ue4ssRelease> {
+  if (!fresh && latest && Date.now() - latest.at < LATEST_TTL_MS) return Promise.resolve(latest.release)
+  if (!latestInFlight) {
+    latestInFlight = fetchLatestRelease()
+      .then((release) => {
+        latest = { at: Date.now(), release }
+        return release
+      })
+      .finally(() => { latestInFlight = null })
+  }
+  return latestInFlight
+}
+
+function prefetchLatestRelease(): void {
+  getLatestRelease().catch(() => { /* ue4ss:status asks again and reports it */ })
+}
+
+/** Drop the kept answer (unit tests). */
+function resetLatestReleaseMemo(): void {
+  latest = null
+  latestInFlight = null
+}
+
+async function fetchLatestRelease(): Promise<Ue4ssRelease> {
   // 優先抓 experimental-latest（pre-release），否則 fallback 到 latest stable
   const releases = await githubGet<GithubRelease[]>(`/repos/${UE4SS_REPO}/releases?per_page=10`)
   if (!Array.isArray(releases) || releases.length === 0) throw new Error('No releases found')
@@ -92,4 +127,4 @@ function downloadRelease(url: string, destPath: string, onProgress: ProgressCall
   return downloadFile(url, destPath, onProgress, ALLOWED_DOWNLOAD_HOSTS)
 }
 
-export { getLatestRelease, downloadRelease }
+export { getLatestRelease, prefetchLatestRelease, resetLatestReleaseMemo, downloadRelease }

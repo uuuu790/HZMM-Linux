@@ -107,7 +107,10 @@ test('installs every archive shape through the dashboard + preview', async () =>
   if (sim.archives.mapMarkers) expectedPaks.push('MapMarkers_P.pak');
   await expect.poll(() => ls(sim.modsDir), { timeout: 20_000 }).toEqual(expect.arrayContaining(expectedPaks));
   expect(ls(sim.modsDir).some(f => f.includes('\\')), 'no literal backslash filenames').toBe(false);
-  await expect.poll(() => fs.existsSync(path.join(sim.ue4ssMods, 'FullWidgetDemo/enabled.txt'))).toBe(true);
+  // Enabled through UE4SS's own registry (the release ships a mods.txt): an
+  // install writes enabled.txt only for a mod no registry lists.
+  await expect.poll(() => fs.existsSync(path.join(sim.ue4ssMods, 'FullWidgetDemo/Scripts/main.lua'))).toBe(true);
+  expect(fs.readFileSync(path.join(sim.ue4ssMods, 'mods.txt'), 'utf8')).toMatch(/FullWidgetDemo\s*:\s*1/);
 
   const mods = await api(() => window.api.mods.scan());
   expect(mods.filter(m => m.enabled).map(m => m.filename)).toEqual(expect.arrayContaining([...expectedPaks, 'FullWidgetDemo']));

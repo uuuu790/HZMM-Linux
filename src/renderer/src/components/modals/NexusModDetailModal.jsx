@@ -4,6 +4,7 @@ import { X, Download, ThumbsUp, User, ExternalLink, RefreshCw, Play, Calendar, S
 import { bbcodeToHtml } from '../../utils/bbcode';
 import { isSelfMod } from '../../utils/nexus-self';
 import { adaptV2Mod } from '../../utils/nexus-mod-adapt';
+import { showErrorToast } from '../../utils/error-toast';
 
 // Group files by Nexus category_id. 1=Main 2=Update 3=Optional 4=Old 5=Misc
 // 6=Deleted 7=Archived — we hide 6/7.
@@ -38,7 +39,7 @@ function formatDate(ts) {
   } catch { return '—'; }
 }
 
-export default function NexusModDetailModal({ mod, t, lang: _lang, onClose, addToast, isPremium, installedSet, installedList, onInstallComplete }) {
+export default function NexusModDetailModal({ mod, t, lang: _lang, onClose, addToast, isPremium, installedSet, installedList, onInstallComplete, guardGameRunning = (run) => run() }) {
   // Coerce to a number — V2 GraphQL serializes ID as string in some responses
   // and number in others; the backend's IPC guards (Number.isInteger) and the
   // installedList filter below (strict ===) both require a real number to
@@ -85,22 +86,24 @@ export default function NexusModDetailModal({ mod, t, lang: _lang, onClose, addT
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const handleInstallFile = async (file) => {
+  const handleInstallFile = (file) => {
     if (installingFileId) return;
     if (!isPremium) {
       addToast(t.nexusPremiumRequired, 'error');
       return;
     }
-    setInstallingFileId(file.file_id);
-    try {
-      await window.api.nexus.installFile(modIdNum, file.file_id);
-      addToast(`${t.nexusInstalledToast}: ${file.name}`, 'success');
-      onInstallComplete?.();
-    } catch (err) {
-      addToast(`${t.nexusInstallFailedToast}: ${err?.message || err}`, 'error');
-    } finally {
-      setInstallingFileId(null);
-    }
+    guardGameRunning(async () => {
+      setInstallingFileId(file.file_id);
+      try {
+        await window.api.nexus.installFile(modIdNum, file.file_id);
+        addToast(`${t.nexusInstalledToast}: ${file.name}`, 'success');
+        onInstallComplete?.();
+      } catch (err) {
+        showErrorToast(addToast, t, t.nexusInstallFailedToast, err?.message || err);
+      } finally {
+        setInstallingFileId(null);
+      }
+    });
   };
 
   const openOnNexus = () => {

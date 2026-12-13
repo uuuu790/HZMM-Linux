@@ -159,12 +159,16 @@ export function buildSimEnv(home, repoRoot) {
   archives.winZipped = path.join(modsIn, 'WinZipped.zip');
   writeZip(archives.winZipped, { 'Mods\\WinZipped_P.pak': pakV11(['HumanitZ/Content/Win/Thing.uasset']) });
 
-  // Fake UE4SS experimental release: proxy dll + core under ue4ss/
+  // Fake UE4SS experimental release: proxy dll + core under ue4ss/, and the
+  // shared Lua libraries every release ships in Mods/shared (without them
+  // HZMM offers a repair).
   const ue4ssZip = path.join(modsIn, 'UE4SS_v3.0.1-fake.zip');
   writeZip(ue4ssZip, {
     'dwmapi.dll': 'proxy',
     'ue4ss/UE4SS.dll': 'core',
     'ue4ss/UE4SS-settings.ini': '[General]\nEnableHotReloadSystem = 1\n',
+    'ue4ss/Mods/shared/Types.lua': '-- types',
+    'ue4ss/Mods/shared/UEHelpers/UEHelpers.lua': '-- helpers',
     'ue4ss/Mods/mods.txt': 'BPModLoaderMod : 1\n',
     'ue4ss/Mods/BPModLoaderMod/Scripts/main.lua': '-- bp loader',
     'ue4ss/Mods/BPModLoaderMod/enabled.txt': '',

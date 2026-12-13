@@ -1,4 +1,6 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
+import { friendlyUpdateErrorText } from '../utils/error-toast';
+import { reportToastOptions } from '../utils/report-bridge';
 
 export function useUpdateHandlers() {
   const [appVersion, setAppVersion] = useState('');
@@ -74,4 +76,21 @@ export function useUpdateHandlers() {
     handleCheckUpdate, handleDownloadUpdate, handleInstallUpdate,
     initVersion,
   };
+}
+
+// When updater.bat couldn't replace the exe it starts this (old) version again,
+// and the main process keeps why. Once the interface is up (`ready`: splash
+// gone, language loaded) ask for it once and say so in an error toast that
+// stays until the player closes it; its report carries the raw message.
+export function useUpdateFailureNotice({ ready, addToast, t }) {
+  const askedRef = useRef(false);
+  useEffect(() => {
+    if (!ready || askedRef.current || !window.api?.appUpdate?.takeInstallFailure) return;
+    askedRef.current = true;
+    window.api.appUpdate.takeInstallFailure().then((raw) => {
+      if (!raw) return;
+      const prefix = t.appUpdateFailed || 'HZMM update failed';
+      addToast(`${prefix}: ${friendlyUpdateErrorText(t, raw)}`, 'error', { ...reportToastOptions(t, `${prefix}: ${raw}`), duration: 0 });
+    }).catch(() => { /* nothing to show without the main process' answer */ });
+  }, [ready, addToast, t]);
 }

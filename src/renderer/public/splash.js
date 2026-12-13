@@ -13,6 +13,11 @@
 //    { formed }, a promise for when the logo has spun in: App.jsx sends
 //    the wave out from the landing and flies the logo once formed (both at
 //    once if the clip cannot play).
+// That is the full version, played the first time each version starts. Later
+// launches play the short one (window.hzmmSplashLaunch, from the preload):
+// the logo stands formed from the first frame, there is no clip to prime or
+// play, and form() resolves as soon as it has started, the flight a beat
+// after the wave.
 (function () {
   var splash = document.getElementById('splash-screen')
   var clip = document.getElementById('splash-liquid')
@@ -24,6 +29,17 @@
   var SETTLE_MS = 500 // keeps circling this long after loading before forming
   var LAND_MS = 1050 // clip time when the pool settles (the wave goes out)
   var FORMED_MS = 1700 // clip time when the logo has spun in (it can fly)
+  var SHORT_FLY_MS = 350 // short version: the wave's head start on the flight
+
+  var launch = window.hzmmSplashLaunch
+  var isShort = !!launch && launch.mode === 'short'
+  if (isShort) {
+    splash.classList.add('short')
+    // Stop the clip loading: its decoder would only compete with the
+    // interface's first paint.
+    if (clip) { clip.removeAttribute('src'); clip.load(); clip = null }
+  }
+
   var goAt = 0
   var primed = !clip
   var mounted = false
@@ -102,6 +118,13 @@
     },
     form: function () {
       return new Promise(function (resolve) {
+        // Short version: nothing to form; hand over once it has started.
+        if (isShort) {
+          started.then(function () {
+            resolve({ formed: new Promise(function (r) { setTimeout(r, SHORT_FLY_MS) }) })
+          })
+          return
+        }
         function start() {
           if (!clip) return resolve({ formed: Promise.resolve() })
           var swapped = false

@@ -1,5 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { Package, Puzzle } from 'lucide-react';
+import { friendlyErrorText, showErrorToast } from '../utils/error-toast';
 
 export function useModHandlers({ addToast, showConfirm, t, isGameRunning, persistSetting, skipInstallPreview, onManualModChange, onConflictsUpdate }) {
   // Called after every user-initiated mod state change (toggle / install /
@@ -90,7 +91,7 @@ export function useModHandlers({ addToast, showConfirm, t, isGameRunning, persis
         addToast(result.enabled ? t.toastEnabled : t.toastDisabled, 'success');
       } catch (err) {
         console.error('Toggle failed:', err);
-        addToast(`${t.toastToggleFailed || 'Toggle failed'}: ${err?.message || err}`, 'error');
+        addToast(`${t.toastToggleFailed || 'Toggle failed'}: ${friendlyErrorText(t, err)}`, 'error');
       }
     };
     if (isGameRunning) {
@@ -103,19 +104,20 @@ export function useModHandlers({ addToast, showConfirm, t, isGameRunning, persis
   // --- Uninstall ---
   const handleUninstallLocalMod = useCallback((filename) => {
     const doRemove = async () => {
-      // Without a catch a failed remove (EACCES, file in use) rejected
-      // unhandled: the confirm dialog had already closed, so the user got
-      // ZERO feedback and the mod stayed listed.
+      // The confirm dialog doesn't await this: an uncaught failure (e.g. the
+      // game holding the pak open) would otherwise vanish without a word.
       try {
         await window.api.mods.remove(filename);
-        await refreshMods();
-        if (activeModuleId === filename) setActiveModuleId(null);
-        notifyManualChange();
-        addToast(t.toastUninstalled, 'warning');
       } catch (err) {
-        console.error('Uninstall failed:', err);
-        addToast(`${t.toastUninstallFailed || 'Uninstall failed'}: ${err?.message || err}`, 'error');
+        console.error('Remove failed:', err);
+        addToast(`${t.toastUninstallFailed || 'Uninstall failed'}: ${friendlyErrorText(t, err)}`, 'error');
+        try { await refreshMods(); } catch { /* list refresh is best-effort */ }
+        return;
       }
+      await refreshMods();
+      if (activeModuleId === filename) setActiveModuleId(null);
+      notifyManualChange();
+      addToast(t.toastUninstalled, 'warning');
     };
 
     // 找出 hybrid 關聯模組名稱
@@ -172,7 +174,7 @@ export function useModHandlers({ addToast, showConfirm, t, isGameRunning, persis
       setShowPreview(false);
       setPreviewData([]);
       setPendingInstallPaths([]);
-      addToast(`${t.toastInstallFailed || 'Install failed'}: ${err.message || err}`, 'error');
+      showErrorToast(addToast, t, t.toastInstallFailed || 'Install failed', err?.message || err);
     } finally {
       setPreviewLoading(false);
     }
@@ -189,7 +191,7 @@ export function useModHandlers({ addToast, showConfirm, t, isGameRunning, persis
       addToast(t.toastInstalled, 'success');
     } catch (err) {
       console.error('Install failed:', err);
-      addToast(`${t.toastInstallFailed || 'Install failed'}: ${err.message || err}`, 'error');
+      showErrorToast(addToast, t, t.toastInstallFailed || 'Install failed', err?.message || err);
     }
   }, [refreshMods, notifyManualChange, addToast, t]);
 
@@ -215,7 +217,7 @@ export function useModHandlers({ addToast, showConfirm, t, isGameRunning, persis
       addToast(t.toastInstalled, 'success');
     } catch (err) {
       console.error('Install failed:', err);
-      addToast(`${t.toastInstallFailed || 'Install failed'}: ${err.message || err}`, 'error');
+      showErrorToast(addToast, t, t.toastInstallFailed || 'Install failed', err?.message || err);
     }
     setPendingInstallPaths([]);
     setPreviewData([]);
